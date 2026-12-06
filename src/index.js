@@ -175,7 +175,10 @@ export default Plugin.define({
     const run = async (sessionID, s, action) => {
       switch (action) {
         case "refresh":
-          return refresh(sessionID, s)
+          await refresh(sessionID, s)
+          // The window is part of the saved state, so persist the new limit now
+          // rather than at the next event.
+          return persist(sessionID, s)
         case "steerSynthetic":
           stats({ kind: "nudge", sessionID, delivery: "steer", cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null })
           return synthetic(sessionID, "steer", texts.steer(s.cycle))
@@ -258,7 +261,9 @@ export default Plugin.define({
             const before = s.used
             const actions = reduce(s, { type, used, finish })
             persist(sessionID, s)
-            if (actions.length) debug(`${type} ${sessionID} used=${used} finish=${finish} -> ${actions.join(",")}`)
+            // Log every event: model.selected and execution.succeeded feed no
+            // action of their own but are exactly what turns the refresh flag.
+            debug(`${type} ${sessionID} used=${used} finish=${finish} -> ${actions.join(",") || "none"}`)
             if (type.startsWith("compaction.")) {
               stats({ kind: "compaction", source: "event", sessionID, type, cycle: s.cycle, usedBefore: before, limit: s.limit })
             }

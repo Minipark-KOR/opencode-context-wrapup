@@ -60,9 +60,17 @@ export function reduce(state, event, actions = []) {
     }
 
     case "execution.succeeded":
-    case "model.selected":
-      // New turn or a model switch may use a different window; re-read it.
+      // A model may have changed without a selection event (provider fallback,
+      // a resumed session). Re-read it before the next step.
       state.needRefresh = true
+      return actions
+
+    case "model.selected":
+      // Refresh right away so the new window is in place before the next
+      // request, and keep the flag: the switch may not have been persisted yet
+      // when this runs, in which case the next step reads it again.
+      state.needRefresh = true
+      actions.push("refresh")
       return actions
 
     case "compaction.started":

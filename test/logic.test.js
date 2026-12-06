@@ -132,10 +132,20 @@ test("execution.succeeded asks for a model refresh next turn", () => {
   assert.deepEqual(started(s), ["refresh"])
 })
 
-test("a model switch asks for a refresh on the next step", () => {
+test("a model switch refreshes now and again on the next step", () => {
   const s = createState()
   s.limit = LIMIT
   started(s)
-  assert.deepEqual(event(s, "model.selected"), [])
+  // Immediate refresh, because the new window must be in place before the next
+  // request; the step refresh stays because the switch may not be persisted yet.
+  assert.deepEqual(event(s, "model.selected"), ["refresh"])
+  assert.deepEqual(started(s), ["refresh"])
+})
+
+test("an execution refresh is lazy: it waits for the next step", () => {
+  const s = createState()
+  s.limit = LIMIT
+  started(s)
+  assert.deepEqual(event(s, "execution.succeeded"), [])
   assert.deepEqual(started(s), ["refresh"])
 })

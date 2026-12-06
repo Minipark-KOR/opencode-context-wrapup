@@ -126,6 +126,14 @@ This is the same number and denominator the OpenCode UI shows, including
 by exactly the step's reasoning tokens (seen live: 168,252 counted vs 168,662
 shown). The plugin reads per-step tokens from `session.step.ended`.
 
+The denominator follows the session's model. `session.model.selected` refreshes
+it immediately (and the next step refreshes again, in case the switch had not
+been persisted when the event arrived), while `session.execution.succeeded`
+refreshes lazily before the next step. Verified live: 200,000 → 1,048,576 →
+262,144 across two switches, with `ratio` recomputed from the new window. A
+switch is still one step behind in one respect: `used` is the previous model's
+reading until the next `step.ended`.
+
 ## Tool-output clearing
 
 The `context` hook edits the **draft request only**; stored history is untouched.
