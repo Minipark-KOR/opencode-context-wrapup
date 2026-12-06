@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { createState, reduce } from "./logic.js"
 import { clearToolOutputs, neutralizeStaleNudges, nudgeTag } from "./edit.js"
 import { resolveConfig } from "./config.js"
+import { usedTokens } from "./tokens.js"
 
 const EN = {
   steer: (tag) =>
@@ -67,17 +68,7 @@ const EVENT_TYPES = [
   "session.deleted",
 ]
 
-// input + cache is what the next request sends; output rides along too. This
-// matches the per-step tokens OpenCode reports and therefore the UI percentage.
-const usedTokens = (tokens) => {
-  const t = tokens || {}
-  return (
-    Number(t.input || 0) +
-    Number(t.output || 0) +
-    Number(t.cache?.read || 0) +
-    Number(t.cache?.write || 0)
-  )
-}
+// Token accounting lives in ./tokens.js so the UI-parity rule is tested.
 
 export default Plugin.define({
   id: "context-wrapup",

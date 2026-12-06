@@ -86,13 +86,15 @@ done ──compaction──> idle: arm again at the next threshold
 ## Context measurement
 
 ```
-used  = input + output + cache.read + cache.write
+used  = input + output + reasoning + cache.read + cache.write
 limit = model.limit.context   (falls back to model.limit.input)
 ratio = used / limit
 ```
 
-This is the same number and denominator the OpenCode UI shows. The plugin reads
-per-step tokens from `session.step.ended`.
+This is the same number and denominator the OpenCode UI shows, including
+`reasoning`, which the UI counts towards the window. Omitting it under-reports
+by exactly the step's reasoning tokens (seen live: 168,252 counted vs 168,662
+shown). The plugin reads per-step tokens from `session.step.ended`.
 
 ## Tool-output clearing
 
