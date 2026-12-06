@@ -56,9 +56,12 @@ export function resolveConfig(raw = {}, env = process.env) {
     return name ? env[name] : undefined
   }
 
-  const threshold = clamp(number(source("threshold"), DEFAULTS.threshold), 0.05, 0.99)
+  // Left undefined unless set: the arm point is derived from the window so a
+  // small window keeps a usable runway (see defaultThreshold).
+  const explicit = source("threshold")
+  const threshold = explicit === undefined || explicit === "" ? undefined : clamp(number(explicit, DEFAULTS.threshold), 0.05, 0.99)
   // Clearing after the nudge would defeat its purpose, so keep it at or below.
-  const clearAt = clamp(number(source("clearAt"), DEFAULTS.clearAt), 0, threshold)
+  const clearAt = clamp(number(source("clearAt"), DEFAULTS.clearAt), 0, threshold ?? DEFAULTS.threshold)
 
   return {
     threshold,

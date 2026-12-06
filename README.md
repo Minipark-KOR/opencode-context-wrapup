@@ -50,7 +50,7 @@ object form to pass options:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `threshold` | `0.78` | Share of the window that triggers the wrap-up notice |
+| `threshold` | derived | Share of the window that triggers the notice; omit to derive it from `compaction.buffer` (0.78 on 200k and 1M windows) |
 | `minRemaining` | `12000` | Also trigger when fewer tokens than this remain |
 | `clearAt` | `0.6` | Share of the window at which old tool output is cleared |
 | `keepRecent` | `3` | Newest tool results kept verbatim |
@@ -116,10 +116,33 @@ corrupt, the plugin starts a fresh, safe cycle.
 ## Context measurement
 
 ```
-used  = input + output + reasoning + cache.read + cache.write
-limit = model.limit.context   (falls back to model.limit.input)
-ratio = used / limit
+used   = input + output + reasoning + cache.read + cache.write
+window = min(limit.input, limit.context)   (whichever exists)
+ratio  = used / window
 ```
+
+`window` is OpenCode's own compaction window ("the model's input limit, capped
+at its context limit"). Using `context` alone is wrong on models whose input
+budget is smaller: big-pickle has `input: 160k` and `context: 200k`, so a flat
+78% of 200k (156k) would land *after* compaction at 136k.
+
+The notice is due when `used` reaches the compaction line minus a margin:
+
+```
+buffer = max(15% of window, 16000)   // compaction.buffer default, with its floor
+margin = max(7% of window, 12000)
+armAt  = window - buffer - margin
+```
+
+That yields 78% for 200k and 1M windows (what was measured live) and an earlier
+point for small windows, where the 16k buffer floor is a much larger share.
+Set `threshold` explicitly to override.
+
+**If you change `compaction.buffer`, set `threshold` too** — plugins cannot read
+the resolved config (the plugin context has no config domain, and `/api/config`
+returns only raw files), so the derived point assumes the default. For a
+percentage buffer `B`, use `threshold = 1 - B - 0.07` (e.g. `"20%"` → `0.73`,
+`"10%"` → `0.83`); for a token buffer, use `1 - (tokens + margin) / window`.
 
 This is the same number and denominator the OpenCode UI shows, including
 `reasoning`, which the UI counts towards the window. Omitting it under-reports
@@ -165,9 +188,9 @@ Written to `${XDG_DATA_HOME:-~/.local/share}/opencode/context-wrapup/`:
 - Compaction is recognised by the `<conversation-checkpoint>` sentinel in the
   stored summary. If a future version changes that format, the event path still
   works; only the reload-proof path degrades.
-- Thresholds are heuristics verified against a 200k window that compacts near
-  85%. Large windows (1M) may want a higher `threshold`; the `minRemaining`
-  floor keeps small windows safe.
+- Thresholds assume the default `compaction.buffer` (`"15%"`, at least 16k).
+  A different buffer needs a `threshold` override, since the plugin cannot read
+  the resolved config.
 - Only OpenCode: this is not a Claude Code or Codex plugin.
 
 ## Development

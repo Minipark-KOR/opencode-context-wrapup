@@ -3,6 +3,29 @@
 
 export const THRESHOLD = 0.78
 
+// OpenCode documents its compaction window as "the model's input limit, capped
+// at its context limit". Using `context` alone over-estimates the window on
+// models such as big-pickle (input 160k, context 200k), which would put the
+// notice after compaction instead of before it.
+export function windowOf(limit) {
+  const input = limit?.input
+  const context = limit?.context
+  if (input > 0 && context > 0) return Math.min(input, context)
+  return input > 0 ? input : context
+}
+
+// `compaction.buffer` defaults to 15% of the window with a 16k floor, and the
+// handoff needs room of its own on top of that. Deriving the fraction keeps 78%
+// on 200k and 1M windows (the cases measured live) while giving small windows a
+// usable runway instead of a flat percentage that leaves 7k tokens.
+export function defaultThreshold(window) {
+  if (!window || window <= 0) return THRESHOLD
+  const buffer = Math.max(window * 0.15, 16_000)
+  const margin = Math.max(window * 0.07, 12_000)
+  // Below roughly 60k there is no room for both, so do not fire on turn one.
+  return Math.min(0.95, Math.max(0.5, (window - buffer - margin) / window))
+}
+
 // A fixed percentage alone is weak on small windows: 22% of 32k is only 7k.
 // Arm when fewer than this many tokens remain, whichever comes first.
 export const MIN_REMAINING = 12_000
@@ -24,7 +47,9 @@ export function createState(config = {}) {
     // so a notice that survives into a newer cycle can be neutralised.
     cycle: 0,
     needRefresh: true,
-    threshold: config.threshold ?? THRESHOLD,
+    // Undefined means "derive from the window", so a model switch or a window
+    // change does not keep a stale fraction.
+    threshold: config.threshold,
     minRemaining: config.minRemaining ?? MIN_REMAINING,
     nudges: config.nudges !== false,
   }
@@ -50,7 +75,8 @@ export function reduce(state, event, actions = []) {
         actions.push("refresh")
         return actions
       }
-      if (!shouldArm(state.used, state.limit, state.threshold, state.minRemaining)) return actions
+      const threshold = state.threshold ?? defaultThreshold(state.limit)
+      if (!shouldArm(state.used, state.limit, threshold, state.minRemaining)) return actions
 
       state.phase = "done"
       // "tool-calls" means another model call is coming in this turn, so the

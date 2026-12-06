@@ -1,9 +1,9 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { createState, reduce, THRESHOLD } from "../src/logic.js"
+import { createState, defaultThreshold, reduce, THRESHOLD, windowOf } from "../src/logic.js"
 
-const LIMIT = 100_000
+const LIMIT = 200_000 // defaultThreshold(200k) is exactly THRESHOLD
 
 const started = (s) => reduce(s, { type: "step.started" })
 const step = (s, used, finish = "tool-calls") => reduce(s, { type: "step.ended", used, finish })
@@ -148,4 +148,41 @@ test("an execution refresh is lazy: it waits for the next step", () => {
   started(s)
   assert.deepEqual(event(s, "execution.succeeded"), [])
   assert.deepEqual(started(s), ["refresh"])
+})
+
+test("the window is the input limit capped at the context limit", () => {
+  assert.equal(windowOf({ context: 200_000, input: 160_000 }), 160_000)
+  assert.equal(windowOf({ context: 200_000 }), 200_000)
+  assert.equal(windowOf({ input: 160_000 }), 160_000)
+  assert.equal(windowOf({}), undefined)
+  assert.equal(windowOf(undefined), undefined)
+})
+
+test("the default arm point follows the documented compaction buffer", () => {
+  // 15% buffer, 7% margin: unchanged on the windows measured live.
+  assert.equal(defaultThreshold(200_000), THRESHOLD)
+  assert.equal(defaultThreshold(1_048_576), THRESHOLD)
+  // A 16k buffer floor is a much larger share of a small window, so the notice
+  // has to come earlier than a flat 78% would put it.
+  assert.ok(defaultThreshold(64_000) < 0.6)
+  assert.ok(defaultThreshold(64_000) > 0.5)
+  // Degenerate windows never fire on the first turn.
+  assert.equal(defaultThreshold(16_000), 0.5)
+  assert.equal(defaultThreshold(0), THRESHOLD)
+})
+
+test("a small window arms earlier than a flat 78%", () => {
+  const s = createState()
+  s.limit = 64_000
+
+  // 78% of 64k is 49.9k, but compaction starts at 48k (64k - 16k buffer).
+  assert.deepEqual(step(s, 46_000, "tool-calls"), ["steerSynthetic"])
+  assert.equal(s.phase, "done")
+})
+
+test("an explicit threshold still overrides the derived one", () => {
+  const s = createState({ threshold: 0.9 })
+  s.limit = 200_000
+
+  assert.deepEqual(step(s, 180_000, "tool-calls"), ["steerSynthetic"])
 })

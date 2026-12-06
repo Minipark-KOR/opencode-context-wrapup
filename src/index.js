@@ -2,7 +2,7 @@ import { Plugin } from "@opencode/plugin"
 import { appendFileSync, existsSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
 
-import { createState, reduce } from "./logic.js"
+import { createState, reduce, windowOf } from "./logic.js"
 import { clearToolOutputs, compactionMarker, neutralizeStaleNudges, nudgeTag } from "./edit.js"
 import { resolveConfig } from "./config.js"
 import { forgetState, loadState, saveState } from "./store.js"
@@ -148,11 +148,15 @@ export default Plugin.define({
           model = fallback?.data ?? fallback
         }
 
-        // Compaction starts at a share of the total window, so `context` is the
-        // right denominator. `input` is smaller on some models and would fire early.
-        const limit = model?.limit?.context ?? model?.limit?.input
+        // Match OpenCode's own window: the input limit capped at the context
+        // limit. Using context alone puts the notice after compaction on models
+        // whose input budget is smaller (big-pickle: 160k of 200k).
+        const limit = windowOf(model?.limit)
         s.limit = limit && limit > 0 ? limit : undefined
-        debug(`refresh ${sessionID} root=${s.root} model=${model?.id} limit=${s.limit}`)
+        debug(
+          `refresh ${sessionID} root=${s.root} model=${model?.id} ` +
+            `context=${model?.limit?.context} input=${model?.limit?.input} window=${s.limit}`,
+        )
       } catch (error) {
         debug(`refresh failed ${sessionID} ${String(error)}`)
       }
