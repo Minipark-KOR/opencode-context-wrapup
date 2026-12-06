@@ -164,6 +164,12 @@ Completed tool results other than the newest `keepRecent` are replaced with a
 short note that keeps a restorable hint (the command, path or URL) so the model
 can re-run the tool. The edit is idempotent.
 
+Clearing starts at `clearAt` and then **stays on for the cycle**. Deciding again
+on the cleared size would be wrong: clearing at 60% makes the next request report
+57%, the check would switch clearing off, and the following uncleared request
+would jump back over 60% — a visible 72% ↔ 57% oscillation every turn. The flag
+resets at compaction.
+
 Clearing invalidates the KV-cache prefix from the first cleared result: that one
 request shows more `input` and less `cache.read`, while the total context drops.
 The draft is deterministic, so later requests re-form the cache.

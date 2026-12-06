@@ -30,6 +30,12 @@ export function defaultThreshold(window) {
 // Arm when fewer than this many tokens remain, whichever comes first.
 export const MIN_REMAINING = 12_000
 
+export function shouldClear(state, clearAt) {
+  if (!state.limit || state.limit <= 0) return false
+  if (state.clearing) return true
+  return state.used / state.limit >= clearAt
+}
+
 export function shouldArm(used, limit, threshold = THRESHOLD, minRemaining = MIN_REMAINING) {
   if (!limit || limit <= 0) return false
   if (used >= limit * threshold) return true
@@ -47,6 +53,11 @@ export function createState(config = {}) {
     // so a notice that survives into a newer cycle can be neutralised.
     cycle: 0,
     needRefresh: true,
+    // Once cleaning has started it stays on for the cycle. Deciding on the
+    // *cleared* size would turn it off again immediately (clear at 60% reports
+    // 57%), and the next uncleared request would jump back over the line,
+    // producing a visible 72% <-> 57% oscillation.
+    clearing: false,
     // Undefined means "derive from the window", so a model switch or a window
     // change does not keep a stale fraction.
     threshold: config.threshold,
@@ -107,6 +118,7 @@ export function reduce(state, event, actions = []) {
       state.cycle += 1
       // The window shrank; do not clear tool output based on the old size.
       state.used = 0
+      state.clearing = false
       state.needRefresh = true
       return actions
 

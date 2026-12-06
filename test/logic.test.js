@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { createState, defaultThreshold, reduce, THRESHOLD, windowOf } from "../src/logic.js"
+import { createState, defaultThreshold, reduce, shouldClear, THRESHOLD, windowOf } from "../src/logic.js"
 
 const LIMIT = 200_000 // defaultThreshold(200k) is exactly THRESHOLD
 
@@ -185,4 +185,26 @@ test("an explicit threshold still overrides the derived one", () => {
   s.limit = 200_000
 
   assert.deepEqual(step(s, 180_000, "tool-calls"), ["steerSynthetic"])
+})
+
+test("clearing latches below its threshold so the size does not oscillate", () => {
+  const s = createState()
+  s.limit = 200_000
+
+  s.used = 100_000 // 50%: quiet
+  assert.equal(shouldClear(s, 0.6), false)
+
+  s.used = 151_000 // 75.5%: crossed the line
+  assert.equal(shouldClear(s, 0.6), true)
+
+  // The cleared request reports 57%, but clearing must stay on; deciding on the
+  // cleared size would flip it off and the next request would jump back.
+  s.clearing = true
+  s.used = 114_000
+  assert.equal(shouldClear(s, 0.6), true)
+
+  // Compaction is the reset: a new cycle starts with a smaller window again.
+  event(s, "compaction.ended")
+  assert.equal(s.clearing, false)
+  assert.equal(shouldClear(s, 0.6), false)
 })

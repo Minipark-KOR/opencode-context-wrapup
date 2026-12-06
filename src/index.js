@@ -2,7 +2,7 @@ import { Plugin } from "@opencode/plugin"
 import { appendFileSync, existsSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
 
-import { createState, reduce, windowOf } from "./logic.js"
+import { createState, reduce, shouldClear, windowOf } from "./logic.js"
 import { clearToolOutputs, compactionMarker, neutralizeStaleNudges, nudgeTag } from "./edit.js"
 import { resolveConfig } from "./config.js"
 import { forgetState, loadState, saveState } from "./store.js"
@@ -224,10 +224,16 @@ export default Plugin.define({
       const stale = neutralizeStaleNudges(draft, s.cycle)
       let cleared = 0
       let savedChars = 0
-      if (config.toolClearing && s.root && s.limit && s.used / s.limit >= config.clearAt) {
+      if (config.toolClearing && s.root && shouldClear(s, config.clearAt)) {
         const result = clearToolOutputs(draft, { keepRecent: config.keepRecent, minChars: config.minChars })
         cleared = result.cleared
         savedChars = result.savedChars
+        // Latch for the rest of the cycle: the cleared request reports a size
+        // below clearAt, and re-deciding on that would flip clearing off again.
+        if (cleared) {
+          s.clearing = true
+          persist(sessionID, s)
+        }
       }
 
       if (stale.neutralized || cleared) {
