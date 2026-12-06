@@ -95,39 +95,85 @@ export function toolResults(messages) {
   return found
 }
 
-// Replace the output of all but the newest `keepRecent` tool results. The
-// mutation is idempotent because the marker is checked first.
-export function clearToolOutputs(messages, { keepRecent = 3, minChars = 2000 } = {}) {
-  const results = toolResults(messages)
-  const targets = results.slice(0, Math.max(0, results.length - keepRecent))
-  let cleared = 0
-  let skipped = 0
-  let savedChars = 0
+// Stable identity for a tool result, used as a watermark so the cleared set
+// does not move from one request to the next.
+const entryID = (entry) => {
+  const part = entry.part
+  return part?.id ?? part?.toolCallId ?? part?.callID ?? part?.state?.callID
+}
 
-  for (const entry of targets) {
-    const output = readOutput(entry)
-    if (output.startsWith(CLEAR_MARK) || output.length < minChars) {
-      skipped += 1
-      continue
-    }
+// Replace old tool output with a short, restorable note.
+//
+// The draft is rebuilt from stored history on every request, so the cleared
+// prefix has to be reapplied each time. `through` records the last cleared
+// result; only when enough *new* output has become eligible (`clearAtLeast`)
+// does the boundary move. Moving it every turn would invalidate the prompt
+// cache on every turn for a handful of tokens saved — Anthropic's
+// `clear_at_least` exists for exactly this.
+export function clearToolOutputs(
+  messages,
+  { keepRecent = 3, minChars = 2000, clearAtLeast = 0, through } = {},
+) {
+  const results = toolResults(messages)
+  const end = Math.max(0, results.length - keepRecent)
+
+  let start = 0
+  if (through !== undefined) {
+    const at = results.findIndex((entry) => entryID(entry) === through)
+    start = at >= 0 && at < end ? at + 1 : 0
+  }
+
+  const rewrite = (entry) => {
+    const current = readOutput(entry)
+    if (typeof current !== "string") return 0
+    if (current.startsWith(CLEAR_MARK) || current.length < minChars) return 0
     const hint = describeInput(entry.input)
     const note = [
       `${CLEAR_MARK} ${entry.name}${hint ? ` ${hint}` : ""}:`,
-      `${output.length} chars removed from this request.`,
+      `${current.length} chars removed from this request.`,
       "Re-run the tool if you need the output again.",
     ].join(" ")
-    savedChars += Math.max(0, output.length - note.length)
     writeOutput(entry, note)
-    cleared += 1
+    return Math.max(0, current.length - note.length)
   }
 
-  return { cleared, skipped, savedChars, results: results.length }
+  // Reapply the settled prefix without counting it as new savings.
+  for (let i = 0; i < start; i += 1) rewrite(results[i])
+
+  const batch = results.slice(start, end)
+  const pendingChars = batch.reduce((sum, entry) => {
+    const current = readOutput(entry)
+    if (typeof current !== "string" || current.startsWith(CLEAR_MARK) || current.length < minChars) return sum
+    return sum + current.length
+  }, 0)
+
+  const advance = batch.length > 0 && (clearAtLeast <= 0 || pendingChars >= clearAtLeast)
+  let cleared = 0
+  let savedChars = 0
+  if (advance) {
+    for (const entry of batch) {
+      const saved = rewrite(entry)
+      if (saved > 0) {
+        cleared += 1
+        savedChars += saved
+      }
+    }
+  }
+
+  return {
+    cleared,
+    savedChars,
+    pendingChars: advance ? 0 : pendingChars,
+    through: (advance && entryID(batch[batch.length - 1])) || through,
+    results: results.length,
+  }
 }
 
 // Neutralise nudges from an older cycle (typically one queued when compaction
 // preempted the turn). Only the outgoing request changes, so the persisted
 // notice stays available if it is ever needed.
-export function neutralizeStaleNudges(messages, cycle) {  let neutralized = 0
+export function neutralizeStaleNudges(messages, cycle) {
+  let neutralized = 0
   for (const message of messages || []) {
     for (const part of partsOf(message)) {
       if (part?.type !== "text" || typeof part.text !== "string") continue

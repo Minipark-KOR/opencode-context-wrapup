@@ -17,7 +17,7 @@ const withDir = (run) => {
 
 test("a saved state round-trips", () => {
   withDir((dir) => {
-    const state = { phase: "done", step: 4, cycle: 2, used: 161000, limit: 200000, compactionID: "msg_1", clearing: true }
+    const state = { phase: "done", step: 4, cycle: 2, used: 161000, limit: 200000, compactionID: "msg_1", clearing: true, clearedThrough: "call-7" }
     saveState(dir, "ses_test", state)
 
     assert.deepEqual(loadState(dir, "ses_test"), state)
@@ -58,6 +58,7 @@ test("values are validated and clamped on load", () => {
       limit: undefined,
       compactionID: undefined,
       clearing: false,
+      clearedThrough: undefined,
     })
   })
 })

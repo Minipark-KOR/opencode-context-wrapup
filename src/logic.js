@@ -119,6 +119,7 @@ export function reduce(state, event, actions = []) {
       // The window shrank; do not clear tool output based on the old size.
       state.used = 0
       state.clearing = false
+      state.clearedThrough = undefined
       state.needRefresh = true
       return actions
 

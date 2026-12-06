@@ -137,3 +137,46 @@ test("compactionMarker keeps the newest summary", () => {
 
   assert.equal(compactionMarker([summary("old"), summary("new")]), "new")
 })
+
+// The draft is rebuilt from stored history on every request, so each call below
+// gets fresh objects, exactly like the real hook.
+const draft = (parts) => wrapped(...parts.map(([id, chars]) => toolPart(id, chars)))
+
+test("clearing keeps the settled prefix and only moves the boundary in batches", () => {
+  const first = clearToolOutputs(draft([["a", 20000], ["b", 20000], ["c", 5000], ["d", 5000]]), {
+    keepRecent: 2,
+    minChars: 1000,
+    clearAtLeast: 20000,
+  })
+  assert.equal(first.cleared, 2)
+  assert.equal(first.through, "call-b")
+
+  // Same history, one new small result: below the batch size, so the boundary
+  // must not move and the prefix stays byte-identical.
+  const second = clearToolOutputs(
+    draft([["a", 20000], ["b", 20000], ["c", 5000], ["d", 5000], ["e", 3000]]),
+    { keepRecent: 2, minChars: 1000, clearAtLeast: 20000, through: first.through },
+  )
+  assert.equal(second.cleared, 0)
+  assert.equal(second.through, "call-b")
+  assert.equal(second.pendingChars, 5000)
+
+  // Another batch accumulates: now it is worth breaking the cache once.
+  const third = clearToolOutputs(
+    draft([["a", 20000], ["b", 20000], ["c", 5000], ["d", 5000], ["e", 3000], ["f", 12000]]),
+    { keepRecent: 2, minChars: 1000, clearAtLeast: 10000, through: second.through },
+  )
+  assert.equal(third.cleared, 2)
+  assert.equal(third.through, "call-d")
+})
+
+test("a missing watermark (after compaction) restarts the batch", () => {
+  const result = clearToolOutputs(draft([["x", 20000], ["y", 20000], ["z", 5000]]), {
+    keepRecent: 1,
+    minChars: 1000,
+    clearAtLeast: 20000,
+    through: "call-does-not-exist",
+  })
+  assert.equal(result.cleared, 2)
+  assert.equal(result.through, "call-y")
+})

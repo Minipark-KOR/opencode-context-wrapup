@@ -54,6 +54,7 @@ object form to pass options:
 | `minRemaining` | `12000` | Also trigger when fewer tokens than this remain |
 | `clearAt` | `0.6` | Share of the window at which old tool output is cleared |
 | `keepRecent` | `3` | Newest tool results kept verbatim |
+| `clearAtLeast` | `20000` | New characters that must become eligible before the clearing boundary moves (protects the prompt cache) |
 | `minChars` | `2000` | Results shorter than this are never cleared |
 | `toolClearing` | `true` | Set `false` to keep full tool history |
 | `nudges` | `true` | Set `false` to disable the wrap-up notice |
@@ -170,6 +171,14 @@ on the cleared size would be wrong: clearing at 60% makes the next request repor
 would jump back over 60% — a visible 72% ↔ 57% oscillation every turn. The flag
 resets at compaction.
 
+The cleared set is also **stable between batches**. The first clear is a big
+jump; afterwards the plugin records the last cleared result (`clearedThrough`)
+and only moves that boundary once `clearAtLeast` new characters have become
+eligible. Moving it every turn would rewrite the request prefix and invalidate
+the prompt cache for a handful of tokens saved — the reason Anthropic's
+`clear_tool_uses` has `clear_at_least`. A missing watermark (after compaction)
+restarts the batch.
+
 Clearing invalidates the KV-cache prefix from the first cleared result: that one
 request shows more `input` and less `cache.read`, while the total context drops.
 The draft is deterministic, so later requests re-form the cache.
@@ -179,7 +188,8 @@ The draft is deterministic, so later requests re-form the cache.
 Written to `${XDG_DATA_HOME:-~/.local/share}/opencode/context-wrapup/`:
 
 - `stats.jsonl`: one JSON line per `nudge`, `compaction`, and `dispatch`
-  (with `used`, `limit`, `ratio`, `neutralized`, `cleared`, `savedChars`).
+  (with `used`, `limit`, `ratio`, `neutralized`, `cleared`, `savedChars`,
+  `pendingChars` — output that is eligible but waiting for the next batch).
   A `compaction` line carries `source: "event" | "history"`; the event line also
   records `usedBefore`, i.e. the ratio the session reached before it compacted.
 - `sessions/`: the saved per-session state described above.

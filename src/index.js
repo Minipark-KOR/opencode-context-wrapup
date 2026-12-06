@@ -224,20 +224,31 @@ export default Plugin.define({
       const stale = neutralizeStaleNudges(draft, s.cycle)
       let cleared = 0
       let savedChars = 0
+      let pendingChars = 0
       if (config.toolClearing && s.root && shouldClear(s, config.clearAt)) {
-        const result = clearToolOutputs(draft, { keepRecent: config.keepRecent, minChars: config.minChars })
-        cleared = result.cleared
-        savedChars = result.savedChars
         // Latch for the rest of the cycle: the cleared request reports a size
         // below clearAt, and re-deciding on that would flip clearing off again.
-        if (cleared) {
+        if (!s.clearing) {
           s.clearing = true
+          persist(sessionID, s)
+        }
+        const result = clearToolOutputs(draft, {
+          keepRecent: config.keepRecent,
+          minChars: config.minChars,
+          clearAtLeast: config.clearAtLeast,
+          through: s.clearedThrough,
+        })
+        cleared = result.cleared
+        savedChars = result.savedChars
+        pendingChars = result.pendingChars
+        if (result.through !== s.clearedThrough) {
+          s.clearedThrough = result.through
           persist(sessionID, s)
         }
       }
 
       if (stale.neutralized || cleared) {
-        stats({ kind: "dispatch", sessionID, cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, neutralized: stale.neutralized, cleared, savedChars })
+        stats({ kind: "dispatch", sessionID, cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, neutralized: stale.neutralized, cleared, savedChars, pendingChars })
         debug(`dispatch ${sessionID} cycle=${s.cycle} stale=${stale.neutralized} cleared=${cleared} saved=${savedChars}`)
       }
     }
