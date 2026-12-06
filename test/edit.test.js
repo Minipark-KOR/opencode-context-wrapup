@@ -6,6 +6,7 @@ import {
   OBSOLETE_TEXT,
   clearToolOutputs,
   cycleOf,
+  compactionMarker,
   neutralizeStaleNudges,
   nudgeTag,
   partsOf,
@@ -96,4 +97,43 @@ test("neutralizeStaleNudges rewrites only older cycles", () => {
   assert.equal(stale.synthetic, true)
   assert.match(current.text, /near 78%/)
   assert.equal(plain.text, "unrelated")
+})
+
+test("compactionMarker finds the summary message and its identity", () => {
+  const messages = [
+    { role: "user", id: "msg_user", content: [{ type: "text", text: "hello" }] },
+    {
+      role: "user",
+      id: "msg_summary",
+      metadata: { keepID: "msg_user" },
+      content: [{ type: "text", text: "<conversation-checkpoint> Summary of the conversation..." }],
+    },
+    { role: "assistant", id: "msg_bot", content: [{ type: "text", text: "ok" }] },
+  ]
+
+  assert.equal(compactionMarker(messages), "msg_summary")
+  assert.equal(compactionMarker([messages[0], messages[2]]), undefined)
+  assert.equal(compactionMarker([]), undefined)
+})
+
+test("compactionMarker ignores an assistant quoting the sentinel", () => {
+  const messages = [
+    {
+      role: "assistant",
+      id: "msg_bot",
+      content: [{ type: "text", text: "The stored message starts with <conversation-checkpoint> and ..." }],
+    },
+  ]
+
+  assert.equal(compactionMarker(messages), undefined)
+})
+
+test("compactionMarker keeps the newest summary", () => {
+  const summary = (id, text = "<conversation-checkpoint> ...") => ({
+    role: "user",
+    id,
+    content: [{ type: "text", text }],
+  })
+
+  assert.equal(compactionMarker([summary("old"), summary("new")]), "new")
 })

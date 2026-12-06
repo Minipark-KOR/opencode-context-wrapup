@@ -83,6 +83,36 @@ done ──compaction──> idle: arm again at the next threshold
   even if the user keeps working.
 - **Subagent sessions are ignored.**
 
+## Compaction detection
+
+The plugin needs to know when a compaction happened: the cycle has to advance, and
+`used` has to drop to zero before the first request of the new cycle (otherwise
+that request would clear tool output based on the old, pre-compaction ratio).
+
+Two independent sources are used:
+
+1. **Events** — `session.compaction.started` / `session.compaction.ended`. Fast,
+   and they also reset the phase. They are missed when the plugin instance is
+   replaced (server restart, `plugin update`, adding or removing a plugin).
+2. **History** — OpenCode stores the compaction as a **user** message whose text
+   starts with `<conversation-checkpoint>` and carries the summary. The `context`
+   hook sees it on every request, so the plugin compares its message id with the
+   one it last recorded. A different id means a new compaction, whether or not the
+   events were seen.
+
+`opencode.log` is not a useful source: it records nothing about compaction.
+
+Because both sources can fire for the same compaction, `cycle` is a monotonic
+counter rather than an exact count — that is all the stale-nudge check needs.
+
+## Saved state
+
+Per-session state (`phase`, `cycle`, `used`, `limit`, last compaction id) is
+written to `sessions/<sessionID>.json` in the data directory, atomically, after
+every event and every compaction observation. A reload therefore keeps the cycle
+and the window reading instead of starting blind; if the file is missing or
+corrupt, the plugin starts a fresh, safe cycle.
+
 ## Context measurement
 
 ```
@@ -113,12 +143,20 @@ Written to `${XDG_DATA_HOME:-~/.local/share}/opencode/context-wrapup/`:
 
 - `stats.jsonl`: one JSON line per `nudge`, `compaction`, and `dispatch`
   (with `used`, `limit`, `ratio`, `neutralized`, `cleared`, `savedChars`).
+  A `compaction` line carries `source: "event" | "history"`; the event line also
+  records `usedBefore`, i.e. the ratio the session reached before it compacted.
+- `sessions/`: the saved per-session state described above.
 - `debug.log`: only when `debug` is enabled or the file exists.
 
 ## Limitations
 
 - There is no plugin API to cancel a queued inbox item; late notices are
   neutralised in the request instead.
+- `cycle` can advance more than once per compaction (event plus history marker).
+  It only ever grows, and that is all the stale check needs.
+- Compaction is recognised by the `<conversation-checkpoint>` sentinel in the
+  stored summary. If a future version changes that format, the event path still
+  works; only the reload-proof path degrades.
 - Thresholds are heuristics verified against a 200k window that compacts near
   85%. Large windows (1M) may want a higher `threshold`; the `minRemaining`
   floor keeps small windows safe.

@@ -1,6 +1,6 @@
 {
   "name": "opencode-context-wrapup",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "OpenCode plugin: offers a handoff before auto-compaction and clears old tool output to reclaim context.",
   "type": "module",
   "exports": {

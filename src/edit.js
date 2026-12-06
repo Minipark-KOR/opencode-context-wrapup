@@ -127,8 +127,7 @@ export function clearToolOutputs(messages, { keepRecent = 3, minChars = 2000 } =
 // Neutralise nudges from an older cycle (typically one queued when compaction
 // preempted the turn). Only the outgoing request changes, so the persisted
 // notice stays available if it is ever needed.
-export function neutralizeStaleNudges(messages, cycle) {
-  let neutralized = 0
+export function neutralizeStaleNudges(messages, cycle) {  let neutralized = 0
   for (const message of messages || []) {
     for (const part of partsOf(message)) {
       if (part?.type !== "text" || typeof part.text !== "string") continue
@@ -140,4 +139,26 @@ export function neutralizeStaleNudges(messages, cycle) {
     }
   }
   return { neutralized }
+}
+
+// OpenCode stores a compaction as a *user* message that wraps the summary, and
+// the summary begins with a checkpoint sentinel. That message is the only
+// durable evidence a compaction happened: the events are missed when the
+// plugin instance is replaced, and the server log records nothing about it.
+export const COMPACTION_MARKS = ["<conversation-checkpoint>", "<conversation-summary>"]
+
+// Identity of the newest compaction in the draft, or undefined. Only user
+// messages are inspected, so an assistant quoting the sentinel cannot match.
+export function compactionMarker(messages) {
+  let marker
+  for (const message of messages || []) {
+    if (message?.role !== "user") continue
+    for (const part of partsOf(message)) {
+      if (part?.type !== "text" || typeof part.text !== "string") continue
+      const head = part.text.slice(0, 200)
+      if (!COMPACTION_MARKS.some((mark) => head.includes(mark))) continue
+      marker = message.id || part.id || head.slice(0, 64)
+    }
+  }
+  return marker
 }

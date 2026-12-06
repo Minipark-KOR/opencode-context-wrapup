@@ -3,8 +3,9 @@ import { appendFileSync, existsSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
 
 import { createState, reduce } from "./logic.js"
-import { clearToolOutputs, neutralizeStaleNudges, nudgeTag } from "./edit.js"
+import { clearToolOutputs, compactionMarker, neutralizeStaleNudges, nudgeTag } from "./edit.js"
 import { resolveConfig } from "./config.js"
+import { forgetState, loadState, saveState } from "./store.js"
 import { usedTokens } from "./tokens.js"
 
 const EN = {
@@ -114,9 +115,17 @@ export default Plugin.define({
           minRemaining: config.minRemaining,
           nudges: config.nudges,
         })
+        // A reload must not reset the cycle (late nudges would stop being
+        // neutralised) or forget that this window was already nearly full.
+        const saved = loadState(config.dataDir, sessionID)
+        if (saved) Object.assign(s, saved)
         states.set(sessionID, s)
       }
       return s
+    }
+
+    const persist = (sessionID, s) => {
+      saveState(config.dataDir, sessionID, s)
     }
 
     // Resolve the context window once per turn. A model switch changes it, so a
@@ -185,8 +194,25 @@ export default Plugin.define({
       if (!Array.isArray(draft)) return
 
       const sessionID = event?.sessionID
-      const s = sessionID ? states.get(sessionID) : undefined
-      if (!s) return
+      if (!sessionID) return
+      // Create-or-restore: after a reload this is the first chance to see the
+      // session, and a persisted cycle must not be lost.
+      const s = state(sessionID)
+
+      // Compaction evidence that outlives the events: the summary is stored as
+      // a user message, so a marker we have not seen means a new cycle. This
+      // also zeroes `used`, which otherwise stays at the pre-compaction ratio
+      // and would clear tool output on the first request of the new cycle.
+      const marker = compactionMarker(draft)
+      if (marker && marker !== s.compactionID) {
+        s.compactionID = marker
+        s.cycle += 1
+        s.phase = "idle"
+        s.used = 0
+        persist(sessionID, s)
+        stats({ kind: "compaction", source: "history", sessionID, cycle: s.cycle })
+        debug(`compaction observed ${sessionID} cycle=${s.cycle}`)
+      }
 
       const stale = neutralizeStaleNudges(draft, s.cycle)
       let cleared = 0
@@ -221,6 +247,7 @@ export default Plugin.define({
           const type = event.type.replace(/^session\./, "")
           if (type === "deleted") {
             states.delete(sessionID)
+            forgetState(config.dataDir, sessionID)
             continue
           }
 
@@ -228,9 +255,13 @@ export default Plugin.define({
           try {
             const used = usedTokens(event.data?.tokens)
             const finish = event.data?.finish
+            const before = s.used
             const actions = reduce(s, { type, used, finish })
+            persist(sessionID, s)
             if (actions.length) debug(`${type} ${sessionID} used=${used} finish=${finish} -> ${actions.join(",")}`)
-            if (type.startsWith("compaction.")) stats({ kind: "compaction", sessionID, type, cycle: s.cycle })
+            if (type.startsWith("compaction.")) {
+              stats({ kind: "compaction", source: "event", sessionID, type, cycle: s.cycle, usedBefore: before, limit: s.limit })
+            }
             for (const action of actions) await run(sessionID, s, action)
           } catch (error) {
             debug(`handler error ${type} ${sessionID} ${String(error)}`)
