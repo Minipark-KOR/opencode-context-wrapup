@@ -179,6 +179,11 @@ the prompt cache for a handful of tokens saved — the reason Anthropic's
 `clear_tool_uses` has `clear_at_least`. A missing watermark (after compaction)
 restarts the batch.
 
+Both compaction paths share one reset. The history marker matters here: a
+reload that missed the events must still drop the previous cycle's clearing
+latch and watermark, otherwise the new cycle would begin clearing tool output
+at its first request instead of at `clearAt`.
+
 Clearing invalidates the KV-cache prefix from the first cleared result: that one
 request shows more `input` and less `cache.read`, while the total context drops.
 The draft is deterministic, so later requests re-form the cache.

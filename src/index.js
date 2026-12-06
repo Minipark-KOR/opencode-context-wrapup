@@ -2,7 +2,7 @@ import { Plugin } from "@opencode/plugin"
 import { appendFileSync, existsSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
 
-import { createState, reduce, shouldClear, windowOf } from "./logic.js"
+import { beginCycle, createState, reduce, shouldClear, windowOf } from "./logic.js"
 import { clearToolOutputs, compactionMarker, neutralizeStaleNudges, nudgeTag } from "./edit.js"
 import { resolveConfig } from "./config.js"
 import { forgetState, loadState, saveState } from "./store.js"
@@ -213,9 +213,9 @@ export default Plugin.define({
       const marker = compactionMarker(draft)
       if (marker && marker !== s.compactionID) {
         s.compactionID = marker
-        s.cycle += 1
-        s.phase = "idle"
-        s.used = 0
+        // Same reset as the event path, including the clearing latch: after a
+        // reload that missed the events this marker is the only boundary.
+        beginCycle(s)
         persist(sessionID, s)
         stats({ kind: "compaction", source: "history", sessionID, cycle: s.cycle })
         debug(`compaction observed ${sessionID} cycle=${s.cycle}`)
@@ -247,7 +247,7 @@ export default Plugin.define({
         }
       }
 
-      if (stale.neutralized || cleared) {
+      if (stale.neutralized || cleared || pendingChars) {
         stats({ kind: "dispatch", sessionID, cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, neutralized: stale.neutralized, cleared, savedChars, pendingChars })
         debug(`dispatch ${sessionID} cycle=${s.cycle} stale=${stale.neutralized} cleared=${cleared} saved=${savedChars}`)
       }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { createState, defaultThreshold, reduce, shouldClear, THRESHOLD, windowOf } from "../src/logic.js"
+import { beginCycle, createState, defaultThreshold, reduce, shouldClear, THRESHOLD, windowOf } from "../src/logic.js"
 
 const LIMIT = 200_000 // defaultThreshold(200k) is exactly THRESHOLD
 
@@ -206,5 +206,26 @@ test("clearing latches below its threshold so the size does not oscillate", () =
   // Compaction is the reset: a new cycle starts with a smaller window again.
   event(s, "compaction.ended")
   assert.equal(s.clearing, false)
+  assert.equal(shouldClear(s, 0.6), false)
+})
+
+test("the history-marker boundary resets clearing and the watermark too", () => {
+  const s = createState()
+  s.limit = 200_000
+  s.phase = "done"
+  s.used = 170_000
+  s.clearing = true
+  s.clearedThrough = "call-7"
+
+  // A reload can miss the compaction events; the summary marker is then the
+  // only boundary, and it has to perform the same reset.
+  beginCycle(s)
+
+  assert.equal(s.cycle, 1)
+  assert.equal(s.phase, "idle")
+  assert.equal(s.used, 0)
+  assert.equal(s.clearing, false)
+  assert.equal(s.clearedThrough, undefined)
+  assert.equal(s.needRefresh, true)
   assert.equal(shouldClear(s, 0.6), false)
 })

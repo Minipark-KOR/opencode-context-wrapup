@@ -66,6 +66,19 @@ export function createState(config = {}) {
   }
 }
 
+// Shared compaction boundary. The event path and the history-marker path must
+// reset exactly the same fields: a reload that missed the events still has to
+// drop the previous cycle's clearing latch and its watermark.
+export function beginCycle(state) {
+  state.phase = "idle"
+  state.cycle += 1
+  // The window shrank; do not clear tool output based on the old size.
+  state.used = 0
+  state.clearing = false
+  state.clearedThrough = undefined
+  state.needRefresh = true
+}
+
 export function reduce(state, event, actions = []) {
   switch (event.type) {
     case "step.started":
@@ -114,13 +127,7 @@ export function reduce(state, event, actions = []) {
     case "compaction.ended":
       // Compaction is the cycle boundary. If it preempted the turn, the nudge
       // was never seen; do not send a late one. Start again from the next 78%.
-      state.phase = "idle"
-      state.cycle += 1
-      // The window shrank; do not clear tool output based on the old size.
-      state.used = 0
-      state.clearing = false
-      state.clearedThrough = undefined
-      state.needRefresh = true
+      beginCycle(state)
       return actions
 
     // step.failed / execution.failed / execution.interrupted and anything else
