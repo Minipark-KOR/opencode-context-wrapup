@@ -1,0 +1,141 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+
+import { createState, reduce, THRESHOLD } from "../src/logic.js"
+
+const LIMIT = 100_000
+
+const started = (s) => reduce(s, { type: "step.started" })
+const step = (s, used, finish = "tool-calls") => reduce(s, { type: "step.ended", used, finish })
+const event = (s, type) => reduce(s, { type })
+
+test("step.started refreshes once, then stays quiet", () => {
+  const s = createState()
+  assert.deepEqual(started(s), ["refresh"])
+  s.limit = LIMIT // the async refresh applied the limit
+  assert.deepEqual(started(s), [])
+})
+
+test("below the threshold does nothing", () => {
+  const s = createState()
+  s.limit = LIMIT
+
+  assert.deepEqual(step(s, LIMIT * (THRESHOLD - 0.01), "stop"), [])
+  assert.equal(s.phase, "idle")
+})
+
+test("crossing 78% on a tool step sends A by steering", () => {
+  const s = createState()
+  s.limit = LIMIT
+
+  assert.deepEqual(step(s, LIMIT * THRESHOLD, "tool-calls"), ["steerSynthetic"])
+  assert.equal(s.phase, "done")
+})
+
+test("crossing 78% on the last step sends B by queueing", () => {
+  const s = createState()
+  s.limit = LIMIT
+
+  assert.deepEqual(step(s, LIMIT * THRESHOLD, "stop"), ["queueSynthetic"])
+  assert.equal(s.phase, "done")
+})
+
+test("a small remaining budget arms before the percentage does", () => {
+  const s = createState()
+  s.limit = 40_000
+
+  // 78% of 40k is 31.2k, but only 12k may remain: at 28.5k just 11.5k is left.
+  assert.ok(28_500 / s.limit < THRESHOLD)
+  assert.deepEqual(step(s, 28_500, "stop"), ["queueSynthetic"])
+  assert.equal(s.phase, "done")
+})
+
+test("compaction bumps the nudge cycle", () => {
+  const s = createState()
+  assert.equal(s.cycle, 0)
+
+  event(s, "compaction.started")
+  assert.equal(s.cycle, 1)
+
+  event(s, "compaction.ended")
+  assert.equal(s.cycle, 2)
+})
+
+test("a spent cycle stays quiet through later steps", () => {
+  const s = createState()
+  s.limit = LIMIT
+  step(s, LIMIT * THRESHOLD, "tool-calls")
+
+  assert.deepEqual(step(s, LIMIT * 0.8, "tool-calls"), [])
+  assert.deepEqual(step(s, LIMIT * 0.82, "stop"), [])
+  assert.equal(s.phase, "done")
+})
+
+test("a spent cycle stays quiet until compaction, then re-arms", () => {
+  const s = createState()
+  s.limit = LIMIT
+  step(s, LIMIT * THRESHOLD, "stop")
+  assert.equal(s.phase, "done")
+
+  assert.deepEqual(step(s, LIMIT * 0.8, "stop"), [])
+  assert.equal(s.phase, "done")
+
+  assert.deepEqual(event(s, "compaction.ended"), [])
+  assert.equal(s.phase, "idle")
+
+  assert.deepEqual(step(s, LIMIT * THRESHOLD, "tool-calls"), ["steerSynthetic"])
+  assert.equal(s.phase, "done")
+})
+
+test("compaction resets a cycle without sending a late nudge", () => {
+  const s = createState()
+  s.limit = LIMIT
+
+  assert.deepEqual(event(s, "compaction.started"), [])
+  assert.equal(s.phase, "idle")
+})
+
+test("a failure does not spend or un-spend the cycle", () => {
+  const s = createState()
+  s.limit = LIMIT
+
+  assert.deepEqual(event(s, "step.failed"), [])
+  assert.equal(s.phase, "idle")
+
+  step(s, LIMIT * THRESHOLD, "stop")
+  assert.equal(s.phase, "done")
+  assert.deepEqual(event(s, "execution.failed"), [])
+  assert.equal(s.phase, "done")
+})
+
+test("subagent sessions are ignored", () => {
+  const s = createState()
+  s.root = false
+  s.limit = LIMIT
+
+  assert.deepEqual(step(s, LIMIT * 0.99, "stop"), [])
+  assert.equal(s.phase, "idle")
+})
+
+test("a step without a known limit asks for a refresh first", () => {
+  const s = createState()
+  // No step.started, so the limit is still unknown.
+  assert.deepEqual(step(s, LIMIT, "stop"), ["refresh"])
+  assert.equal(s.phase, "idle")
+})
+
+test("execution.succeeded asks for a model refresh next turn", () => {
+  const s = createState()
+  s.limit = LIMIT
+  started(s)
+  assert.deepEqual(event(s, "execution.succeeded"), [])
+  assert.deepEqual(started(s), ["refresh"])
+})
+
+test("a model switch asks for a refresh on the next step", () => {
+  const s = createState()
+  s.limit = LIMIT
+  started(s)
+  assert.deepEqual(event(s, "model.selected"), [])
+  assert.deepEqual(started(s), ["refresh"])
+})

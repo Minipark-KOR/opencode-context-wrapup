@@ -1,0 +1,76 @@
+import { homedir } from "node:os"
+import { join } from "node:path"
+
+export const DEFAULTS = Object.freeze({
+  threshold: 0.78,
+  minRemaining: 12_000,
+  clearAt: 0.6,
+  keepRecent: 3,
+  minChars: 2_000,
+  toolClearing: true,
+  nudges: true,
+  language: "en",
+  debug: false,
+  stats: true,
+})
+
+const ENV_KEYS = {
+  threshold: "CONTEXT_WRAPUP_THRESHOLD",
+  minRemaining: "CONTEXT_WRAPUP_MIN_REMAINING",
+  clearAt: "CONTEXT_WRAPUP_CLEAR_AT",
+  keepRecent: "CONTEXT_WRAPUP_KEEP_RECENT",
+  minChars: "CONTEXT_WRAPUP_MIN_CHARS",
+  toolClearing: "CONTEXT_WRAPUP_TOOL_CLEARING",
+  nudges: "CONTEXT_WRAPUP_NUDGES",
+  language: "CONTEXT_WRAPUP_LANGUAGE",
+  debug: "CONTEXT_WRAPUP_DEBUG",
+  stats: "CONTEXT_WRAPUP_STATS",
+}
+
+const number = (value, fallback) => {
+  if (value === undefined || value === null || value === "") return fallback
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : fallback
+}
+
+const bool = (value, fallback) => {
+  if (value === undefined || value === null || value === "") return fallback
+  if (typeof value === "boolean") return value
+  return value === "1" || value === "true" || value === "yes"
+}
+
+const clamp = (value, low, high) => Math.min(high, Math.max(low, value))
+
+export function defaultDataDir(env = process.env) {
+  const base = env.XDG_DATA_HOME || join(homedir(), ".local", "share")
+  return join(base, "opencode", "context-wrapup")
+}
+
+// Options come from `opencode.jsonc`:
+//   { "plugins": [{ "package": "...", "options": { "threshold": 0.8 } }] }
+// Environment variables are a shortcut for quick experiments.
+export function resolveConfig(raw = {}, env = process.env) {
+  const source = (key) => {
+    if (raw[key] !== undefined) return raw[key]
+    const name = ENV_KEYS[key]
+    return name ? env[name] : undefined
+  }
+
+  const threshold = clamp(number(source("threshold"), DEFAULTS.threshold), 0.05, 0.99)
+  // Clearing after the nudge would defeat its purpose, so keep it at or below.
+  const clearAt = clamp(number(source("clearAt"), DEFAULTS.clearAt), 0, threshold)
+
+  return {
+    threshold,
+    minRemaining: Math.max(0, number(source("minRemaining"), DEFAULTS.minRemaining)),
+    clearAt,
+    keepRecent: Math.max(0, Math.floor(number(source("keepRecent"), DEFAULTS.keepRecent))),
+    minChars: Math.max(0, Math.floor(number(source("minChars"), DEFAULTS.minChars))),
+    toolClearing: bool(source("toolClearing"), DEFAULTS.toolClearing),
+    nudges: bool(source("nudges"), DEFAULTS.nudges),
+    language: source("language") === "ko" ? "ko" : "en",
+    debug: bool(source("debug"), DEFAULTS.debug),
+    stats: bool(source("stats"), DEFAULTS.stats),
+    dataDir: raw.dataDir || env.CONTEXT_WRAPUP_DATA_DIR || defaultDataDir(env),
+  }
+}

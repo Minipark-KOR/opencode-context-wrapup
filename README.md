@@ -1,0 +1,131 @@
+# opencode-context-wrapup
+
+An [OpenCode](https://opencode.ai) v2 plugin that keeps a long session from
+sliding into auto-compaction unnoticed.
+
+- At **78%** of the context window it asks the agent to wrap up: report what it
+  finished, then ask the user whether to write a handoff and end the session.
+- **Steers** the notice into the running turn when a tool call follows, and
+  **queues** it at the turn boundary otherwise.
+- From **60%** it clears *old* tool output from the outgoing request, so the
+  wrap-up notice is not the only thing standing between the session and
+  compaction.
+- Resets at compaction; a notice that was queued when compaction preempted the
+  turn is neutralised instead of arriving late with a stale "78%" claim.
+
+Nothing is automatic: the plugin never writes a handoff and never ends a session.
+The user decides.
+
+## Install
+
+```sh
+opencode plugin add github:Minipark-KOR/opencode-context-wrapup
+```
+
+Or drop the directory into `~/.config/opencode/plugins/`. If you already have a
+local copy, remove it first — two plugins with the same id will conflict.
+
+Requires OpenCode **v2.x** (tested with 2.4.3).
+
+## Options
+
+`opencode plugin add` writes an entry to `opencode.json(c)`. Replace it with the
+object form to pass options:
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "opencode-context-wrapup",
+      "options": {
+        "threshold": 0.78,
+        "clearAt": 0.6,
+        "keepRecent": 3,
+        "language": "en"
+      }
+    }
+  ]
+}
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `threshold` | `0.78` | Share of the window that triggers the wrap-up notice |
+| `minRemaining` | `12000` | Also trigger when fewer tokens than this remain |
+| `clearAt` | `0.6` | Share of the window at which old tool output is cleared |
+| `keepRecent` | `3` | Newest tool results kept verbatim |
+| `minChars` | `2000` | Results shorter than this are never cleared |
+| `toolClearing` | `true` | Set `false` to keep full tool history |
+| `nudges` | `true` | Set `false` to disable the wrap-up notice |
+| `language` | `"en"` | `"en"` or `"ko"` for the notice text |
+| `debug` | `false` | Write `debug.log` in the data directory |
+| `stats` | `true` | Write `stats.jsonl` in the data directory |
+| `dataDir` | XDG data dir | Override the diagnostics directory |
+
+Environment shortcuts exist for experiments, e.g. `CONTEXT_WRAPUP_THRESHOLD`,
+`CONTEXT_WRAPUP_DEBUG=1`, `CONTEXT_WRAPUP_LANGUAGE=ko`.
+
+## How it decides
+
+```
+idle ──threshold──┬─ finish = "tool-calls" ─> steer (inside this turn)
+                  └─ finish = anything else ─> queue (right after this turn)
+
+(one per cycle) ──> done: silent until compaction
+done ──compaction──> idle: arm again at the next threshold
+```
+
+- **A (`steer`)**: delivered before the next model call, so the model can finish
+  the current task and ask about the handoff in the same turn.
+- **B (`queue`)**: delivered after the turn ends, so the ask happens in the next
+  turn.
+- **One nudge per cycle**: after A or B the plugin stays quiet until compaction,
+  even if the user keeps working.
+- **Subagent sessions are ignored.**
+
+## Context measurement
+
+```
+used  = input + output + cache.read + cache.write
+limit = model.limit.context   (falls back to model.limit.input)
+ratio = used / limit
+```
+
+This is the same number and denominator the OpenCode UI shows. The plugin reads
+per-step tokens from `session.step.ended`.
+
+## Tool-output clearing
+
+The `context` hook edits the **draft request only**; stored history is untouched.
+Completed tool results other than the newest `keepRecent` are replaced with a
+short note that keeps a restorable hint (the command, path or URL) so the model
+can re-run the tool. The edit is idempotent.
+
+Clearing invalidates the KV-cache prefix from the first cleared result: that one
+request shows more `input` and less `cache.read`, while the total context drops.
+The draft is deterministic, so later requests re-form the cache.
+
+## Diagnostics
+
+Written to `${XDG_DATA_HOME:-~/.local/share}/opencode/context-wrapup/`:
+
+- `stats.jsonl`: one JSON line per `nudge`, `compaction`, and `dispatch`
+  (with `used`, `limit`, `ratio`, `neutralized`, `cleared`, `savedChars`).
+- `debug.log`: only when `debug` is enabled or the file exists.
+
+## Limitations
+
+- There is no plugin API to cancel a queued inbox item; late notices are
+  neutralised in the request instead.
+- Thresholds are heuristics verified against a 200k window that compacts near
+  85%. Large windows (1M) may want a higher `threshold`; the `minRemaining`
+  floor keeps small windows safe.
+- Only OpenCode: this is not a Claude Code or Codex plugin.
+
+## Development
+
+```sh
+npm test        # node --test, no build step
+```
+
+MIT licensed.

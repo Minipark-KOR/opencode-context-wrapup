@@ -1,0 +1,99 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+
+import {
+  CLEAR_MARK,
+  OBSOLETE_TEXT,
+  clearToolOutputs,
+  cycleOf,
+  neutralizeStaleNudges,
+  nudgeTag,
+  partsOf,
+} from "../src/edit.js"
+
+const output = (chars) => "x".repeat(chars)
+
+const toolPart = (id, chars, input = {}) => ({
+  type: "tool",
+  tool: "bash",
+  callID: `call-${id}`,
+  state: { status: "completed", input, output: output(chars), title: "t", metadata: {} },
+})
+
+const wrapped = (...parts) => [{ info: { role: "assistant" }, parts }]
+
+test("partsOf accepts both wrapped messages and bare parts", () => {
+  assert.equal(partsOf({ parts: [1, 2] }).length, 2)
+  assert.equal(partsOf({ content: [1] }).length, 1)
+  assert.equal(partsOf({ type: "text", text: "hi" }).length, 1)
+  assert.deepEqual(partsOf(undefined), [])
+})
+
+test("clearToolOutputs keeps the newest tool results intact", () => {
+  const old = toolPart("old", 5000, { command: "cat big.log" })
+  const newA = toolPart("a", 5000)
+  const newB = toolPart("b", 5000)
+  const newC = toolPart("c", 5000)
+  const messages = wrapped(old, newA, newB, newC)
+
+  const result = clearToolOutputs(messages, { keepRecent: 3, minChars: 1000 })
+
+  assert.equal(result.cleared, 1)
+  assert.ok(result.savedChars > 4000)
+  assert.ok(old.state.output.startsWith(CLEAR_MARK))
+  assert.match(old.state.output, /command=cat big\.log/)
+  for (const part of [newA, newB, newC]) assert.equal(part.state.output.length, 5000)
+})
+
+test("clearToolOutputs leaves short outputs and non-completed tools alone", () => {
+  const small = toolPart("small", 900)
+  const running = toolPart("running", 9000)
+  running.state.status = "running"
+  const messages = wrapped(small, running)
+
+  // With no keepRecent budget the short/running parts are the only candidates.
+  const result = clearToolOutputs(messages, { keepRecent: 0, minChars: 1000 })
+
+  assert.equal(result.cleared, 0)
+  assert.equal(small.state.output.length, 900)
+  assert.equal(running.state.output.length, 9000)
+})
+
+test("clearing is idempotent", () => {
+  const old = toolPart("old", 4000)
+  const keep = [toolPart("a", 4000), toolPart("b", 4000), toolPart("c", 4000)]
+  const messages = wrapped(old, ...keep)
+
+  const first = clearToolOutputs(messages, { keepRecent: 3, minChars: 500 })
+  const second = clearToolOutputs(messages, { keepRecent: 3, minChars: 500 })
+
+  assert.equal(first.cleared, 1)
+  assert.equal(second.cleared, 0)
+  assert.equal(second.savedChars, 0)
+})
+
+test("clearToolOutputs reads bare part arrays too", () => {
+  const messages = [toolPart("a", 4000), toolPart("b", 4000), toolPart("c", 4000), toolPart("d", 4000)]
+  const result = clearToolOutputs(messages, { keepRecent: 1, minChars: 1000 })
+  assert.equal(result.cleared, 3)
+  assert.equal(messages[3].state.output.length, 4000)
+})
+
+test("cycle tags round-trip", () => {
+  assert.equal(cycleOf(`${nudgeTag(7)} hello`), 7)
+  assert.equal(cycleOf("no tag here"), undefined)
+})
+
+test("neutralizeStaleNudges rewrites only older cycles", () => {
+  const stale = { type: "text", text: `${nudgeTag(1)} near 78%` }
+  const current = { type: "text", text: `${nudgeTag(2)} near 78%` }
+  const plain = { type: "text", text: "unrelated" }
+
+  const result = neutralizeStaleNudges(wrapped(stale, current, plain), 2)
+
+  assert.equal(result.neutralized, 1)
+  assert.equal(stale.text, OBSOLETE_TEXT)
+  assert.equal(stale.synthetic, true)
+  assert.match(current.text, /near 78%/)
+  assert.equal(plain.text, "unrelated")
+})

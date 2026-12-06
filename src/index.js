@@ -1,0 +1,264 @@
+import { Plugin } from "@opencode/plugin"
+import { appendFileSync, existsSync, mkdirSync } from "node:fs"
+import { join } from "node:path"
+
+import { createState, reduce } from "./logic.js"
+import { clearToolOutputs, neutralizeStaleNudges, nudgeTag } from "./edit.js"
+import { resolveConfig } from "./config.js"
+
+const EN = {
+  steer: (tag) =>
+    [
+      nudgeTag(tag),
+      "[context-wrapup] This session is near 78% of its context window.",
+      "Do not start new work. Finish the task you are on now.",
+      "Then, in your final message:",
+      "1) briefly report what you just finished,",
+      "2) ask the user whether to write the handoff and end the session, or keep working.",
+      "When the user agrees, write the handoff with three short sections: Decisions, Open questions, Next steps.",
+      "Do not write the handoff until the user answers.",
+    ].join("\n"),
+  queue: (tag) =>
+    [
+      nudgeTag(tag),
+      "[context-wrapup] This session is near 78% of its context window and the turn just ended.",
+      "In your next message, briefly report the result of the work you just finished,",
+      "then ask the user whether to write the handoff and end the session, or keep working.",
+      "When the user agrees, write the handoff with three short sections: Decisions, Open questions, Next steps.",
+      "Do not write the handoff until the user answers.",
+    ].join(" "),
+}
+
+const KO = {
+  steer: (tag) =>
+    [
+      nudgeTag(tag),
+      "[context-wrapup] 이 세션은 컨텍스트 창의 78%에 가깝습니다.",
+      "새 작업을 시작하지 말고, 지금 하던 작업을 끝내세요.",
+      "그런 다음 마지막 메시지에서:",
+      "1) 방금 끝낸 일을 간단히 보고하고,",
+      "2) 핸드오프를 작성하고 세션을 끝낼지, 계속 작업할지 사용자에게 물으세요.",
+      "사용자가 동의하면 Decisions / Open questions / Next steps 세 섹션으로 작성하세요.",
+      "사용자가 답하기 전에는 핸드오프를 작성하지 마세요.",
+    ].join("\n"),
+  queue: (tag) =>
+    [
+      nudgeTag(tag),
+      "[context-wrapup] 이 세션은 컨텍스트 창의 78%에 가깝고 방금 턴이 끝났습니다.",
+      "다음 메시지에서 방금 끝낸 일의 결과를 간단히 보고한 뒤,",
+      "핸드오프를 작성하고 세션을 끝낼지, 계속 작업할지 사용자에게 물으세요.",
+      "사용자가 동의하면 Decisions / Open questions / Next steps 세 섹션으로 작성하세요.",
+      "사용자가 답하기 전에는 핸드오프를 작성하지 마세요.",
+    ].join(" "),
+}
+
+const messagesFor = (language) => (language === "ko" ? KO : EN)
+
+const EVENT_TYPES = [
+  "session.step.started",
+  "session.step.ended",
+  "session.step.failed",
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+  "session.model.selected",
+  "session.compaction.started",
+  "session.compaction.ended",
+  "session.deleted",
+]
+
+// input + cache is what the next request sends; output rides along too. This
+// matches the per-step tokens OpenCode reports and therefore the UI percentage.
+const usedTokens = (tokens) => {
+  const t = tokens || {}
+  return (
+    Number(t.input || 0) +
+    Number(t.output || 0) +
+    Number(t.cache?.read || 0) +
+    Number(t.cache?.write || 0)
+  )
+}
+
+export default Plugin.define({
+  id: "context-wrapup",
+  async setup(ctx) {
+    const config = resolveConfig(ctx.options || {})
+    const texts = messagesFor(config.language)
+    const states = new Map()
+    const controller = new AbortController()
+    const registrations = []
+
+    try {
+      mkdirSync(config.dataDir, { recursive: true })
+    } catch {
+      // A read-only data dir only disables diagnostics.
+    }
+    const debugFile = join(config.dataDir, "debug.log")
+    const statsFile = join(config.dataDir, "stats.jsonl")
+
+    const debug = (message) => {
+      if (!config.debug && !existsSync(debugFile)) return
+      try {
+        appendFileSync(debugFile, `${new Date().toISOString()} ${message}\n`)
+      } catch {
+        // Diagnostics must never break the plugin.
+      }
+    }
+    const stats = (entry) => {
+      if (!config.stats) return
+      try {
+        appendFileSync(statsFile, `${JSON.stringify({ t: new Date().toISOString(), ...entry })}\n`)
+      } catch {
+        // Observability must never break the plugin.
+      }
+    }
+
+    debug(`loaded opencode=${ctx.app?.version} dataDir=${config.dataDir}`)
+
+    const state = (sessionID) => {
+      let s = states.get(sessionID)
+      if (!s) {
+        s = createState({
+          threshold: config.threshold,
+          minRemaining: config.minRemaining,
+          nudges: config.nudges,
+        })
+        states.set(sessionID, s)
+      }
+      return s
+    }
+
+    // Resolve the context window once per turn. A model switch changes it, so a
+    // spent cycle / compaction sets needRefresh again.
+    const refresh = async (sessionID, s) => {
+      try {
+        const info = await ctx.session.get({ sessionID })
+        s.root = !info.parentID
+
+        let model
+        if (info.model) {
+          const ref = info.model
+          const listed = await ctx.model.list()
+          const models = Array.isArray(listed) ? listed : listed?.data ?? []
+          model = models.find(
+            (m) => m.providerID === ref.providerID && (m.id === ref.id || m.modelID === ref.id),
+          )
+        } else {
+          const fallback = await ctx.model.default({ directory: info.location?.directory })
+          model = fallback?.data ?? fallback
+        }
+
+        // Compaction starts at a share of the total window, so `context` is the
+        // right denominator. `input` is smaller on some models and would fire early.
+        const limit = model?.limit?.context ?? model?.limit?.input
+        s.limit = limit && limit > 0 ? limit : undefined
+        debug(`refresh ${sessionID} root=${s.root} model=${model?.id} limit=${s.limit}`)
+      } catch (error) {
+        debug(`refresh failed ${sessionID} ${String(error)}`)
+      }
+    }
+
+    const synthetic = async (sessionID, delivery, text) => {
+      try {
+        await ctx.session.synthetic({
+          sessionID,
+          description: "Context wrap-up",
+          delivery,
+          resume: true,
+          text,
+        })
+      } catch (error) {
+        debug(`synthetic failed ${sessionID} ${delivery} ${String(error)}`)
+      }
+    }
+
+    const run = async (sessionID, s, action) => {
+      switch (action) {
+        case "refresh":
+          return refresh(sessionID, s)
+        case "steerSynthetic":
+          stats({ kind: "nudge", sessionID, delivery: "steer", cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null })
+          return synthetic(sessionID, "steer", texts.steer(s.cycle))
+        case "queueSynthetic":
+          stats({ kind: "nudge", sessionID, delivery: "queue", cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null })
+          return synthetic(sessionID, "queue", texts.queue(s.cycle))
+        default:
+          return undefined
+      }
+    }
+
+    // Request-time editing: the draft is discarded after dispatch, so the
+    // stored history is untouched and nothing is lost permanently.
+    const onContext = (event) => {
+      const draft = event?.messages
+      if (!Array.isArray(draft)) return
+
+      const sessionID = event?.sessionID
+      const s = sessionID ? states.get(sessionID) : undefined
+      if (!s) return
+
+      const stale = neutralizeStaleNudges(draft, s.cycle)
+      let cleared = 0
+      let savedChars = 0
+      if (config.toolClearing && s.root && s.limit && s.used / s.limit >= config.clearAt) {
+        const result = clearToolOutputs(draft, { keepRecent: config.keepRecent, minChars: config.minChars })
+        cleared = result.cleared
+        savedChars = result.savedChars
+      }
+
+      if (stale.neutralized || cleared) {
+        stats({ kind: "dispatch", sessionID, cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, neutralized: stale.neutralized, cleared, savedChars })
+        debug(`dispatch ${sessionID} cycle=${s.cycle} stale=${stale.neutralized} cleared=${cleared} saved=${savedChars}`)
+      }
+    }
+
+    try {
+      const registration = await ctx.session.hook("context", onContext)
+      if (registration?.dispose) registrations.push(registration)
+      debug("context hook registered")
+    } catch (error) {
+      // Older runtimes may not expose the hook; the nudge still works without it.
+      debug(`context hook unavailable ${String(error)}`)
+    }
+
+    void (async () => {
+      try {
+        for await (const event of ctx.event.subscribe({ signal: controller.signal, types: EVENT_TYPES })) {
+          const sessionID = event.data?.sessionID
+          if (!sessionID) continue
+
+          const type = event.type.replace(/^session\./, "")
+          if (type === "deleted") {
+            states.delete(sessionID)
+            continue
+          }
+
+          const s = state(sessionID)
+          try {
+            const used = usedTokens(event.data?.tokens)
+            const finish = event.data?.finish
+            const actions = reduce(s, { type, used, finish })
+            if (actions.length) debug(`${type} ${sessionID} used=${used} finish=${finish} -> ${actions.join(",")}`)
+            if (type.startsWith("compaction.")) stats({ kind: "compaction", sessionID, type, cycle: s.cycle })
+            for (const action of actions) await run(sessionID, s, action)
+          } catch (error) {
+            debug(`handler error ${type} ${sessionID} ${String(error)}`)
+          }
+        }
+      } catch (error) {
+        debug(`loop ended ${String(error)}`)
+      }
+    })()
+
+    return () => {
+      controller.abort()
+      for (const registration of registrations) {
+        try {
+          void registration.dispose()
+        } catch {
+          // Already gone.
+        }
+      }
+    }
+  },
+})
