@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { beginCycle, createState, reduce, shouldClear, trackPending, windowOf } from "./logic.js"
 import { clearToolOutputs, compactionMarker, neutralizeStaleNudges, nudgeTag } from "./edit.js"
 import { resolveConfig } from "./config.js"
-import { claimInstance, releaseInstance, settleInstance } from "./instance.js"
+import { claimInstance, contextHookHandler, releaseInstance, settleInstance } from "./instance.js"
 import { forgetState, loadState, saveState } from "./store.js"
 import { usedTokens } from "./tokens.js"
 
@@ -291,6 +291,10 @@ export default Plugin.define({
       }
     }
 
+    // The hook handler resolves this through the process-wide slot, so a
+    // registration kept from a load race still reaches the instance that won.
+    slot.handleContext = onContext
+
     const dispose = () => {
       controller.abort()
     }
@@ -303,13 +307,10 @@ export default Plugin.define({
     // it reloads the plugin, so a process-wide "already installed" flag left the
     // plugin with no hook after its second reload (measured live: every request
     // kept arriving without a `context` line while the event loop still ran).
-    // The handler is inert once this instance is retired, so a setup that lost
-    // the race cannot double-handle an event through a stale registration.
+    // The handler routes to the slot, so the registration kept from a load race
+    // still reaches the instance that won it.
     try {
-      slot.hook = await ctx.session.hook("context", (event) => {
-        if (!slot.active) return
-        onContext(event)
-      })
+      slot.hook = await ctx.session.hook("context", contextHookHandler())
       debug("context hook installed")
     } catch (error) {
       // Older runtimes may not expose the hook; the nudge still works without it.

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { claimInstance, releaseInstance, settleInstance } from "../src/instance.js"
+import { claimInstance, contextHookHandler, releaseInstance, settleInstance } from "../src/instance.js"
 
 const host = () => ({})
 const slotOf = (h) => h[Symbol.for("opencode-context-wrapup.instance")]
@@ -89,6 +89,58 @@ test("retiring leaves the context hook to the server", () => {
   claimInstance(h)
 
   assert.equal(disposed, 0)
+})
+
+test("the context handler follows the instance that holds the slot", () => {
+  const h = host()
+  const seen = []
+
+  const first = claimInstance(h)
+  settleInstance(first, () => {}, h)
+  first.handleContext = (event) => seen.push(["first", event.id])
+
+  // The registration the server keeps from a race can belong to the setup that
+  // was just retired; routing through the slot still reaches the winner.
+  const keptHandler = contextHookHandler(h)
+  const second = claimInstance(h)
+  settleInstance(second, () => {}, h)
+  second.handleContext = (event) => seen.push(["second", event.id])
+
+  keptHandler({ id: "a" })
+  contextHookHandler(h)({ id: "b" })
+
+  assert.deepEqual(seen, [
+    ["second", "a"],
+    ["second", "b"],
+  ])
+})
+
+test("a retired instance handles no request", () => {
+  const h = host()
+  const first = claimInstance(h)
+  settleInstance(first, () => {}, h)
+  let handled = 0
+  first.handleContext = () => { handled += 1 }
+  const handler = contextHookHandler(h)
+
+  claimInstance(h) // retires first, no replacement handler yet
+  handler({ id: "a" })
+
+  assert.equal(handled, 0)
+})
+
+test("two live registrations handle an event once", () => {
+  const h = host()
+  const token = claimInstance(h)
+  settleInstance(token, () => {}, h)
+  let handled = 0
+  token.handleContext = () => { handled += 1 }
+
+  const event = { id: "a" }
+  contextHookHandler(h)(event)
+  contextHookHandler(h)(event)
+
+  assert.equal(handled, 1)
 })
 
 test("the owner's cleanup disposes its context hook", () => {

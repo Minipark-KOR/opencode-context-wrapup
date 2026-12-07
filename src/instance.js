@@ -12,14 +12,31 @@
 // loses the slot does not just disappear: it disposes itself when it finishes,
 // because the token it holds is already inactive.
 //
-// The context hook is not shared through that slot. OpenCode tears a plugin's
-// hooks down when it reloads it, so a process-wide "already installed" flag
-// survived the teardown and left the plugin with no hook after its second
-// reload (measured live). Each load registers its own hook after it wins the
-// slot, and the handler is inert once its instance is retired: a load that
-// loses a race registers nothing.
+// The context hook is not shared through that slot either. Each load registers
+// its own hook, because OpenCode tears a plugin's hooks down when it reloads it:
+// a process-wide "already installed" flag survived the teardown and left the
+// plugin with no hook at all after its second reload. The registration handler
+// resolves the current slot when it runs, because in a load race the first
+// registration is the one the server keeps — and that one may belong to the
+// setup that has just been retired.
 
 const SLOT = Symbol.for("opencode-context-wrapup.instance")
+const SEEN = Symbol.for("opencode-context-wrapup.context-seen")
+
+// Handler for a load's context hook. It routes to whichever instance holds the
+// slot now, and handles each event once even if two loads registered a handler.
+export function contextHookHandler(host = globalThis) {
+  return (event) => {
+    const token = host[SLOT]
+    if (!token || !token.active || typeof token.handleContext !== "function") return
+    if (event && typeof event === "object") {
+      const seen = host[SEEN] || (host[SEEN] = new WeakSet())
+      if (seen.has(event)) return
+      seen.add(event)
+    }
+    token.handleContext(event)
+  }
+}
 
 export function claimInstance(host = globalThis) {
   const previous = host[SLOT]
