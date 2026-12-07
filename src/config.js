@@ -8,7 +8,7 @@ export const DEFAULTS = Object.freeze({
   keepRecent: 3,
   // Characters that must become eligible before the clearing boundary moves.
   // One bigger jump is cheaper than invalidating the prompt cache every turn.
-  clearAtLeast: 20_000,
+  clearAtLeast: 60_000,
   minChars: 2_000,
   toolClearing: true,
   nudges: true,

@@ -54,7 +54,7 @@ object form to pass options:
 | `minRemaining` | `12000` | Also trigger when fewer tokens than this remain |
 | `clearAt` | `0.6` | Share of the window at which old tool output is cleared |
 | `keepRecent` | `3` | Newest tool results kept verbatim |
-| `clearAtLeast` | `20000` | New characters that must become eligible before the clearing boundary moves (protects the prompt cache) |
+| `clearAtLeast` | `60000` | New characters that must become eligible before the clearing boundary moves (protects the prompt cache; lower it on small windows) |
 | `minChars` | `2000` | Results shorter than this are never cleared |
 | `toolClearing` | `true` | Set `false` to keep full tool history |
 | `nudges` | `true` | Set `false` to disable the wrap-up notice |
@@ -183,6 +183,14 @@ Both compaction paths share one reset. The history marker matters here: a
 reload that missed the events must still drop the previous cycle's clearing
 latch and watermark, otherwise the new cycle would begin clearing tool output
 at its first request instead of at `clearAt`.
+
+`clearAtLeast` is sized against the fixed suffix, not the batch. On a 200k
+window with `keepRecent: 3`, a 20k-character batch reclaimed 3.9k tokens and cost
+20.4k re-read tokens (break-even ~5 requests) because the newest three results
+alone were ~18k tokens: that suffix is re-read on every move no matter how small
+the batch. At 60k characters one move reclaims ~12k tokens for ~30k, a ~2.5
+request break-even, and 60k of new output costs ~30k of re-read instead of ~67k
+across three moves. Small windows should lower it.
 
 Clearing invalidates the KV-cache prefix from the first cleared result: that one
 request shows more `input` and less `cache.read`, while the total context drops.
