@@ -112,10 +112,26 @@ const entryID = (entry) => {
 // `clear_at_least` exists for exactly this.
 export function clearToolOutputs(
   messages,
-  { keepRecent = 3, minChars = 2000, clearAtLeast = 0, through } = {},
+  { keepRecent = 3, keepRecentChars = 0, minChars = 2000, clearAtLeast = 0, through } = {},
 ) {
   const results = toolResults(messages)
-  const end = Math.max(0, results.length - keepRecent)
+  let end = Math.max(0, results.length - keepRecent)
+
+  // A move re-reads the whole suffix (`end..`), so three large results cost
+  // more than the batch itself. Cap the suffix by size as well as count, but
+  // never clear the newest result: the model is about to use it.
+  if (keepRecentChars > 0 && results.length > 0) {
+    const size = (entry) => {
+      const value = readOutput(entry)
+      return typeof value === "string" ? value.length : 0
+    }
+    let kept = 0
+    for (let i = end; i < results.length; i += 1) kept += size(results[i])
+    while (end < results.length - 1 && kept > keepRecentChars) {
+      kept -= size(results[end])
+      end += 1
+    }
+  }
 
   let start = 0
   if (through !== undefined) {

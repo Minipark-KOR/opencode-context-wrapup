@@ -240,6 +240,7 @@ export default Plugin.define({
         }
         const result = clearToolOutputs(draft, {
           keepRecent: config.keepRecent,
+          keepRecentChars: config.keepRecentTokens * 4,
           minChars: config.minChars,
           clearAtLeast: config.clearAtLeast,
           through: s.clearedThrough,

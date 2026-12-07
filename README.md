@@ -53,7 +53,8 @@ object form to pass options:
 | `threshold` | derived | Share of the window that triggers the notice; omit to derive it from `compaction.buffer` (0.78 on 200k and 1M windows) |
 | `minRemaining` | `12000` | Also trigger when fewer tokens than this remain |
 | `clearAt` | `0.6` | Share of the window at which old tool output is cleared |
-| `keepRecent` | `3` | Newest tool results kept verbatim |
+| `keepRecent` | `3` | Most newest tool results kept verbatim |
+| `keepRecentTokens` | `10000` | Size budget (estimated tokens, 4 chars each) for those newest results; `0` disables |
 | `clearAtLeast` | `60000` | New characters that must become eligible before the clearing boundary moves (protects the prompt cache; lower it on small windows) |
 | `minChars` | `2000` | Results shorter than this are never cleared |
 | `toolClearing` | `true` | Set `false` to keep full tool history |
@@ -191,6 +192,13 @@ alone were ~18k tokens: that suffix is re-read on every move no matter how small
 the batch. At 60k characters one move reclaims ~12k tokens for ~30k, a ~2.5
 request break-even, and 60k of new output costs ~30k of re-read instead of ~67k
 across three moves. Small windows should lower it.
+
+That same measurement is why the suffix is capped by size as well as count.
+`keepRecentTokens` (default 10k, ~40k characters) keeps the newest results
+verbatim up to that budget and pushes the rest into the batch, so three large
+outputs stop inflating every move. The newest result is always kept even if it
+alone exceeds the budget — clearing what the model just received would be worse
+than the extra suffix.
 
 Clearing invalidates the KV-cache prefix from the first cleared result: that one
 request shows more `input` and less `cache.read`, while the total context drops.

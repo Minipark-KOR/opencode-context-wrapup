@@ -46,6 +46,35 @@ test("clearToolOutputs keeps the newest tool results intact", () => {
   for (const part of [newA, newB, newC]) assert.equal(part.state.output.length, 5000)
 })
 
+test("keepRecentChars shrinks the kept suffix instead of keeping three large outputs", () => {
+  const a = toolPart("a", 10_000)
+  const b = toolPart("b", 10_000)
+  const c = toolPart("c", 10_000)
+  const d = toolPart("d", 10_000)
+  const messages = wrapped(a, b, c, d)
+
+  // Count alone would keep 3 results (30k chars); the 25k budget keeps c and d.
+  const result = clearToolOutputs(messages, { keepRecent: 3, keepRecentChars: 25_000, minChars: 1000 })
+
+  assert.ok(a.state.output.startsWith(CLEAR_MARK))
+  assert.ok(b.state.output.startsWith(CLEAR_MARK))
+  assert.equal(c.state.output.length, 10_000)
+  assert.equal(d.state.output.length, 10_000)
+  assert.equal(result.cleared, 2)
+})
+
+test("a newest result over the budget is still kept", () => {
+  const old = toolPart("old", 10_000)
+  const newest = toolPart("newest", 50_000)
+  const messages = wrapped(old, newest)
+
+  const result = clearToolOutputs(messages, { keepRecent: 3, keepRecentChars: 25_000, minChars: 1000 })
+
+  assert.ok(old.state.output.startsWith(CLEAR_MARK))
+  assert.equal(newest.state.output.length, 50_000)
+  assert.equal(result.cleared, 1)
+})
+
 test("clearToolOutputs leaves short outputs and non-completed tools alone", () => {
   const small = toolPart("small", 900)
   const running = toolPart("running", 9000)

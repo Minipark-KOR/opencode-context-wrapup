@@ -6,6 +6,10 @@ export const DEFAULTS = Object.freeze({
   minRemaining: 12_000,
   clearAt: 0.6,
   keepRecent: 3,
+  // Size budget for the newest results that stay verbatim, in estimated
+  // tokens (4 chars each). A move re-reads this suffix, so three large outputs
+  // can cost more than the batch that triggered the move.
+  keepRecentTokens: 10_000,
   // Characters that must become eligible before the clearing boundary moves.
   // One bigger jump is cheaper than invalidating the prompt cache every turn.
   clearAtLeast: 60_000,
@@ -22,6 +26,7 @@ const ENV_KEYS = {
   minRemaining: "CONTEXT_WRAPUP_MIN_REMAINING",
   clearAt: "CONTEXT_WRAPUP_CLEAR_AT",
   keepRecent: "CONTEXT_WRAPUP_KEEP_RECENT",
+  keepRecentTokens: "CONTEXT_WRAPUP_KEEP_RECENT_TOKENS",
   clearAtLeast: "CONTEXT_WRAPUP_CLEAR_AT_LEAST",
   minChars: "CONTEXT_WRAPUP_MIN_CHARS",
   toolClearing: "CONTEXT_WRAPUP_TOOL_CLEARING",
@@ -72,6 +77,7 @@ export function resolveConfig(raw = {}, env = process.env) {
     minRemaining: Math.max(0, number(source("minRemaining"), DEFAULTS.minRemaining)),
     clearAt,
     keepRecent: Math.max(0, Math.floor(number(source("keepRecent"), DEFAULTS.keepRecent))),
+    keepRecentTokens: Math.max(0, Math.floor(number(source("keepRecentTokens"), DEFAULTS.keepRecentTokens))),
     clearAtLeast: Math.max(0, Math.floor(number(source("clearAtLeast"), DEFAULTS.clearAtLeast))),
     minChars: Math.max(0, Math.floor(number(source("minChars"), DEFAULTS.minChars))),
     toolClearing: bool(source("toolClearing"), DEFAULTS.toolClearing),
