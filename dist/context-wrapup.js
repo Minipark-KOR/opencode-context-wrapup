@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, mkdirSync as mkdirSync2 } from "node:fs";
 import { join as join3 } from "node:path";
 
 // src/logic.js
-var THRESHOLD = 0.78;
+var THRESHOLD = 0.7;
 function windowOf(limit) {
   const input = limit?.input;
   const context = limit?.context;
@@ -15,7 +15,7 @@ function windowOf(limit) {
 function defaultThreshold(window) {
   if (!window || window <= 0) return THRESHOLD;
   const buffer = Math.max(window * 0.15, 16e3);
-  const margin = Math.max(window * 0.07, 12e3);
+  const margin = Math.max(window * 0.15, 12e3);
   return Math.min(0.95, Math.max(0.5, (window - buffer - margin) / window));
 }
 var MIN_REMAINING = 12e3;
@@ -111,6 +111,7 @@ function reduce(state, event, actions = []) {
       const threshold = state.threshold ?? defaultThreshold(state.limit);
       if (!shouldArm(state.used, state.limit, threshold, state.minRemaining)) return actions;
       state.phase = "done";
+      state.armedAt = threshold;
       actions.push(event.finish === "tool-calls" ? "steerSynthetic" : "queueSynthetic");
       return actions;
     }
@@ -292,7 +293,7 @@ function compactionMarker(messages) {
 import { homedir } from "node:os";
 import { join } from "node:path";
 var DEFAULTS = Object.freeze({
-  threshold: 0.78,
+  threshold: 0.7,
   minRemaining: 12e3,
   clearAt: 0.6,
   // Minutes of idle before a request counts as cold. Anthropic's ephemeral
@@ -509,9 +510,9 @@ function usedTokens(tokens) {
 
 // src/index.js
 var EN = {
-  steer: (tag) => [
+  steer: (tag, percent = 70) => [
     nudgeTag(tag),
-    "[context-wrapup] This session is near 78% of its context window.",
+    `[context-wrapup] This session is near ${percent}% of its context window.`,
     "Do not start new work. Finish the task you are on now.",
     "Then, in your final message:",
     "1) briefly report what you just finished,",
@@ -519,9 +520,9 @@ var EN = {
     "When the user agrees, write the handoff with three short sections: Decisions, Open questions, Next steps.",
     "Do not write the handoff until the user answers."
   ].join("\n"),
-  queue: (tag) => [
+  queue: (tag, percent = 70) => [
     nudgeTag(tag),
-    "[context-wrapup] This session is near 78% of its context window and the turn just ended.",
+    `[context-wrapup] This session is near ${percent}% of its context window and the turn just ended.`,
     "In your next message, briefly report the result of the work you just finished,",
     "then ask the user whether to write the handoff and end the session, or keep working.",
     "When the user agrees, write the handoff with three short sections: Decisions, Open questions, Next steps.",
@@ -529,9 +530,9 @@ var EN = {
   ].join(" ")
 };
 var KO = {
-  steer: (tag) => [
+  steer: (tag, percent = 70) => [
     nudgeTag(tag),
-    "[context-wrapup] \uC774 \uC138\uC158\uC740 \uCEE8\uD14D\uC2A4\uD2B8 \uCC3D\uC758 78%\uC5D0 \uAC00\uAE5D\uC2B5\uB2C8\uB2E4.",
+    `[context-wrapup] \uC774 \uC138\uC158\uC740 \uCEE8\uD14D\uC2A4\uD2B8 \uCC3D\uC758 ${percent}%\uC5D0 \uAC00\uAE5D\uC2B5\uB2C8\uB2E4.`,
     "\uC0C8 \uC791\uC5C5\uC744 \uC2DC\uC791\uD558\uC9C0 \uB9D0\uACE0, \uC9C0\uAE08 \uD558\uB358 \uC791\uC5C5\uC744 \uB05D\uB0B4\uC138\uC694.",
     "\uADF8\uB7F0 \uB2E4\uC74C \uB9C8\uC9C0\uB9C9 \uBA54\uC2DC\uC9C0\uC5D0\uC11C:",
     "1) \uBC29\uAE08 \uB05D\uB0B8 \uC77C\uC744 \uAC04\uB2E8\uD788 \uBCF4\uACE0\uD558\uACE0,",
@@ -539,9 +540,9 @@ var KO = {
     "\uC0AC\uC6A9\uC790\uAC00 \uB3D9\uC758\uD558\uBA74 Decisions / Open questions / Next steps \uC138 \uC139\uC158\uC73C\uB85C \uC791\uC131\uD558\uC138\uC694.",
     "\uC0AC\uC6A9\uC790\uAC00 \uB2F5\uD558\uAE30 \uC804\uC5D0\uB294 \uD578\uB4DC\uC624\uD504\uB97C \uC791\uC131\uD558\uC9C0 \uB9C8\uC138\uC694."
   ].join("\n"),
-  queue: (tag) => [
+  queue: (tag, percent = 70) => [
     nudgeTag(tag),
-    "[context-wrapup] \uC774 \uC138\uC158\uC740 \uCEE8\uD14D\uC2A4\uD2B8 \uCC3D\uC758 78%\uC5D0 \uAC00\uAE5D\uACE0 \uBC29\uAE08 \uD134\uC774 \uB05D\uB0AC\uC2B5\uB2C8\uB2E4.",
+    `[context-wrapup] \uC774 \uC138\uC158\uC740 \uCEE8\uD14D\uC2A4\uD2B8 \uCC3D\uC758 ${percent}%\uC5D0 \uAC00\uAE5D\uACE0 \uBC29\uAE08 \uD134\uC774 \uB05D\uB0AC\uC2B5\uB2C8\uB2E4.`,
     "\uB2E4\uC74C \uBA54\uC2DC\uC9C0\uC5D0\uC11C \uBC29\uAE08 \uB05D\uB0B8 \uC77C\uC758 \uACB0\uACFC\uB97C \uAC04\uB2E8\uD788 \uBCF4\uACE0\uD55C \uB4A4,",
     "\uD578\uB4DC\uC624\uD504\uB97C \uC791\uC131\uD558\uACE0 \uC138\uC158\uC744 \uB05D\uB0BC\uC9C0, \uACC4\uC18D \uC791\uC5C5\uD560\uC9C0 \uC0AC\uC6A9\uC790\uC5D0\uAC8C \uBB3C\uC73C\uC138\uC694.",
     "\uC0AC\uC6A9\uC790\uAC00 \uB3D9\uC758\uD558\uBA74 Decisions / Open questions / Next steps \uC138 \uC139\uC158\uC73C\uB85C \uC791\uC131\uD558\uC138\uC694.",
@@ -549,6 +550,7 @@ var KO = {
   ].join(" ")
 };
 var messagesFor = (language) => language === "ko" ? KO : EN;
+var percentOf = (s) => Math.round((s.armedAt ?? s.threshold ?? defaultThreshold(s.limit ?? 0)) * 100);
 var EVENT_TYPES = [
   "session.step.started",
   "session.step.ended",
@@ -658,10 +660,10 @@ var index_default = {
           return persist(sessionID, s);
         case "steerSynthetic":
           stats({ kind: "nudge", sessionID, delivery: "steer", cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null });
-          return synthetic(sessionID, "steer", texts.steer(s.cycle));
+          return synthetic(sessionID, "steer", texts.steer(s.cycle, percentOf(s)));
         case "queueSynthetic":
           stats({ kind: "nudge", sessionID, delivery: "queue", cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null });
-          return synthetic(sessionID, "queue", texts.queue(s.cycle));
+          return synthetic(sessionID, "queue", texts.queue(s.cycle, percentOf(s)));
         default:
           return void 0;
       }

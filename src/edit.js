@@ -17,7 +17,7 @@ export const CLEAR_MARK = "[context-wrapup:cleared]"
 export const NUDGE_TAG = "[wrapup:"
 
 // Nudges carry the cycle they belong to. After compaction bumps the cycle, a
-// notice queued earlier is stale and must not claim "near 78%" again. It also
+// notice queued earlier is stale and must not claim a "near X%" warning again. It also
 // must not read as a task of its own: after compaction the task lives in the
 // checkpoint, not in this notice.
 export const OBSOLETE_TEXT = [

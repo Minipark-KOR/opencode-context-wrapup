@@ -3,15 +3,23 @@
 An [OpenCode](https://opencode.ai) v2 plugin that keeps a long session from
 sliding into auto-compaction unnoticed.
 
-- At **78%** of the context window it asks the agent to wrap up: report what it
+- At **70%** of the context window it asks the agent to wrap up: report what it
   finished, then ask the user whether to write a handoff and end the session.
+  The point is derived so a small window arms earlier; the notice quotes the
+  fraction that actually armed it.
 - **Steers** the notice into the running turn when a tool call follows, and
   **queues** it at the turn boundary otherwise.
 - From **60%** it clears *old* tool output from the outgoing request, so the
   wrap-up notice is not the only thing standing between the session and
   compaction.
+
+Why 70% and not 78%: measured live on a 200k window, auto-compaction fired at
+84% (168k). A 78% notice (156k) left 12k tokens, two to four minutes at the
+observed burn rate — too little to finish a task and write a handoff. `used`
+grows mostly from the model's own reasoning tokens in that zone, which clearing
+cannot reclaim, so the notice is the only lever that acts there.
 - Resets at compaction; a notice that was queued when compaction preempted the
-  turn is neutralised instead of arriving late with a stale "78%" claim.
+  turn is neutralised instead of arriving late with a stale "near X%" claim.
 
 Nothing is automatic: the plugin never writes a handoff and never ends a session.
 The user decides.
@@ -58,7 +66,7 @@ object form to pass options:
     {
       "package": "opencode-context-wrapup",
       "options": {
-        "threshold": 0.78,
+        "threshold": 0.7,
         "clearAt": 0.6,
         "keepRecent": 3,
         "language": "en"
@@ -70,7 +78,7 @@ object form to pass options:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `threshold` | derived | Share of the window that triggers the notice; omit to derive it from `compaction.buffer` (0.78 on 200k and 1M windows) |
+| `threshold` | derived | Share of the window that triggers the notice; omit to derive it from `compaction.buffer` (0.70 on 160k, 200k and 1M windows) |
 | `minRemaining` | `12000` | Also trigger when fewer tokens than this remain |
 | `clearAt` | `0.6` | Share of the window at which old tool output is cleared |
 | `coldIdleMinutes` | `5` | Idle minutes before a request counts as cold; 30 is the measured choice for Zen/DeepSeek (28 warm, 30 cold), 5 for Anthropic |
@@ -131,7 +139,7 @@ counter rather than an exact count — that is all the stale-nudge check needs.
 ### Stale notices
 
 A notice queued when compaction preempted the turn is neutralised in the
-request instead of arriving late with a stale "78%" claim. That rewriting has
+request instead of arriving late with a stale "near X%" claim. That rewriting has
 to be surgical: a checkpoint is **one user message** that wraps the summary and
 the ~15k-token tail of recent messages, and that tail quotes the stale nudge.
 Replacing the whole text part therefore deletes the summary and the kept tail —
@@ -163,18 +171,21 @@ ratio  = used / window
 `window` is OpenCode's own compaction window ("the model's input limit, capped
 at its context limit"). Using `context` alone is wrong on models whose input
 budget is smaller: big-pickle has `input: 160k` and `context: 200k`, so a flat
-78% of 200k (156k) would land *after* compaction at 136k.
+78% of 200k (156k) would land *after* compaction at 136k, and a flat 70% of
+200k would too — which is why the point is derived from the window, not fixed.
 
 The notice is due when `used` reaches the compaction line minus a margin:
 
 ```
 buffer = max(15% of window, 16000)   // compaction.buffer default, with its floor
-margin = max(7% of window, 12000)
+margin = max(15% of window, 12000)   // room for the handoff itself
 armAt  = window - buffer - margin
 ```
 
-That yields 78% for 200k and 1M windows (what was measured live) and an earlier
-point for small windows, where the 16k buffer floor is a much larger share.
+Giving the margin the same share as the buffer yields 70% for 160k, 200k and 1M
+windows — half of the pre-compaction space goes to the wrap-up. Small windows
+land earlier still (69% at 100k, 56% at 64k), because the 16k buffer floor is a
+much larger share of them.
 Set `threshold` explicitly to override.
 
 **If you change `compaction.buffer`, set `threshold` too** — plugins cannot read

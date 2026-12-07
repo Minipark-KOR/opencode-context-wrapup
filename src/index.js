@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
 
-import { beginCycle, createState, reduce, shouldClear, trackPending, windowOf } from "./logic.js"
+import { beginCycle, createState, defaultThreshold, reduce, shouldClear, trackPending, windowOf } from "./logic.js"
 import { clearToolOutputs, compactionMarker, neutralizeStaleNudges, nudgeTag } from "./edit.js"
 import { resolveConfig } from "./config.js"
 import { claimInstance, contextHookHandler, releaseInstance, settleInstance } from "./instance.js"
@@ -9,10 +9,10 @@ import { forgetState, loadState, saveState } from "./store.js"
 import { usedTokens } from "./tokens.js"
 
 const EN = {
-  steer: (tag) =>
+  steer: (tag, percent = 70) =>
     [
       nudgeTag(tag),
-      "[context-wrapup] This session is near 78% of its context window.",
+      `[context-wrapup] This session is near ${percent}% of its context window.`,
       "Do not start new work. Finish the task you are on now.",
       "Then, in your final message:",
       "1) briefly report what you just finished,",
@@ -20,10 +20,10 @@ const EN = {
       "When the user agrees, write the handoff with three short sections: Decisions, Open questions, Next steps.",
       "Do not write the handoff until the user answers.",
     ].join("\n"),
-  queue: (tag) =>
+  queue: (tag, percent = 70) =>
     [
       nudgeTag(tag),
-      "[context-wrapup] This session is near 78% of its context window and the turn just ended.",
+      `[context-wrapup] This session is near ${percent}% of its context window and the turn just ended.`,
       "In your next message, briefly report the result of the work you just finished,",
       "then ask the user whether to write the handoff and end the session, or keep working.",
       "When the user agrees, write the handoff with three short sections: Decisions, Open questions, Next steps.",
@@ -32,10 +32,10 @@ const EN = {
 }
 
 const KO = {
-  steer: (tag) =>
+  steer: (tag, percent = 70) =>
     [
       nudgeTag(tag),
-      "[context-wrapup] 이 세션은 컨텍스트 창의 78%에 가깝습니다.",
+      `[context-wrapup] 이 세션은 컨텍스트 창의 ${percent}%에 가깝습니다.`,
       "새 작업을 시작하지 말고, 지금 하던 작업을 끝내세요.",
       "그런 다음 마지막 메시지에서:",
       "1) 방금 끝낸 일을 간단히 보고하고,",
@@ -43,10 +43,10 @@ const KO = {
       "사용자가 동의하면 Decisions / Open questions / Next steps 세 섹션으로 작성하세요.",
       "사용자가 답하기 전에는 핸드오프를 작성하지 마세요.",
     ].join("\n"),
-  queue: (tag) =>
+  queue: (tag, percent = 70) =>
     [
       nudgeTag(tag),
-      "[context-wrapup] 이 세션은 컨텍스트 창의 78%에 가깝고 방금 턴이 끝났습니다.",
+      `[context-wrapup] 이 세션은 컨텍스트 창의 ${percent}%에 가깝고 방금 턴이 끝났습니다.`,
       "다음 메시지에서 방금 끝낸 일의 결과를 간단히 보고한 뒤,",
       "핸드오프를 작성하고 세션을 끝낼지, 계속 작업할지 사용자에게 물으세요.",
       "사용자가 동의하면 Decisions / Open questions / Next steps 세 섹션으로 작성하세요.",
@@ -55,6 +55,11 @@ const KO = {
 }
 
 const messagesFor = (language) => (language === "ko" ? KO : EN)
+
+// The notice quotes the fraction that armed it. `armedAt` is recorded by the
+// state machine when it fires; the derived value covers a state restored from a
+// snapshot written by an older version, which has no `armedAt`.
+const percentOf = (s) => Math.round((s.armedAt ?? s.threshold ?? defaultThreshold(s.limit ?? 0)) * 100)
 
 const EVENT_TYPES = [
   "session.step.started",
@@ -202,10 +207,10 @@ export default {
           return persist(sessionID, s)
         case "steerSynthetic":
           stats({ kind: "nudge", sessionID, delivery: "steer", cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null })
-          return synthetic(sessionID, "steer", texts.steer(s.cycle))
+          return synthetic(sessionID, "steer", texts.steer(s.cycle, percentOf(s)))
         case "queueSynthetic":
           stats({ kind: "nudge", sessionID, delivery: "queue", cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null })
-          return synthetic(sessionID, "queue", texts.queue(s.cycle))
+          return synthetic(sessionID, "queue", texts.queue(s.cycle, percentOf(s)))
         default:
           return undefined
       }

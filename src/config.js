@@ -2,7 +2,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 
 export const DEFAULTS = Object.freeze({
-  threshold: 0.78,
+  threshold: 0.7,
   minRemaining: 12_000,
   clearAt: 0.6,
   // Minutes of idle before a request counts as cold. Anthropic's ephemeral

@@ -115,8 +115,8 @@ test("cycle tags round-trip", () => {
 })
 
 test("neutralizeStaleNudges rewrites only older cycles", () => {
-  const stale = { type: "text", text: `${nudgeTag(1)} near 78%` }
-  const current = { type: "text", text: `${nudgeTag(2)} near 78%` }
+  const stale = { type: "text", text: `${nudgeTag(1)} near 70%` }
+  const current = { type: "text", text: `${nudgeTag(2)} near 70%` }
   const plain = { type: "text", text: "unrelated" }
 
   const result = neutralizeStaleNudges(wrapped(stale, current, plain), 2)
@@ -124,7 +124,7 @@ test("neutralizeStaleNudges rewrites only older cycles", () => {
   assert.equal(result.neutralized, 1)
   assert.equal(stale.text, OBSOLETE_TEXT)
   assert.equal(stale.synthetic, true)
-  assert.match(current.text, /near 78%/)
+  assert.match(current.text, /near 70%/)
   assert.equal(plain.text, "unrelated")
 })
 
@@ -142,7 +142,7 @@ test("neutralizeStaleNudges never rewrites a checkpoint that quotes a stale nudg
     "- Finish the auth migration.",
     "</summary>",
     "<recent-context>",
-    `[User]: ${nudgeTag(0)} [context-wrapup] This session is near 78% of its context window.`,
+    `[User]: ${nudgeTag(0)} [context-wrapup] This session is near 70% of its context window.`,
     "[Assistant]: Checking the callback handler now.",
     "</recent-context>",
     "</conversation-checkpoint>",

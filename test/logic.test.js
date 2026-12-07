@@ -24,7 +24,7 @@ test("below the threshold does nothing", () => {
   assert.equal(s.phase, "idle")
 })
 
-test("crossing 78% on a tool step sends A by steering", () => {
+test("crossing the arm point on a tool step sends A by steering", () => {
   const s = createState()
   s.limit = LIMIT
 
@@ -32,7 +32,7 @@ test("crossing 78% on a tool step sends A by steering", () => {
   assert.equal(s.phase, "done")
 })
 
-test("crossing 78% on the last step sends B by queueing", () => {
+test("crossing the arm point on the last step sends B by queueing", () => {
   const s = createState()
   s.limit = LIMIT
 
@@ -40,12 +40,12 @@ test("crossing 78% on the last step sends B by queueing", () => {
   assert.equal(s.phase, "done")
 })
 
-test("a small remaining budget arms before the percentage does", () => {
-  const s = createState()
+test("a small remaining budget arms before an explicit percentage does", () => {
+  const s = createState({ threshold: 0.9 })
   s.limit = 40_000
 
-  // 78% of 40k is 31.2k, but only 12k may remain: at 28.5k just 11.5k is left.
-  assert.ok(28_500 / s.limit < THRESHOLD)
+  // 36k would be 90% of 40k, but only 12k may remain: at 28.5k just 11.5k is left.
+  assert.ok(28_500 / s.limit < 0.9)
   assert.deepEqual(step(s, 28_500, "stop"), ["queueSynthetic"])
   assert.equal(s.phase, "done")
 })
@@ -213,11 +213,12 @@ test("the window is the input limit capped at the context limit", () => {
 })
 
 test("the default arm point follows the documented compaction buffer", () => {
-  // 15% buffer, 7% margin: unchanged on the windows measured live.
+  // 15% buffer plus a 15% handoff margin lands on 70% for the large windows.
   assert.equal(defaultThreshold(200_000), THRESHOLD)
+  assert.equal(defaultThreshold(160_000), THRESHOLD) // big-pickle: input 160k
   assert.equal(defaultThreshold(1_048_576), THRESHOLD)
   // A 16k buffer floor is a much larger share of a small window, so the notice
-  // has to come earlier than a flat 78% would put it.
+  // has to come earlier than a flat 70% would put it.
   assert.ok(defaultThreshold(64_000) < 0.6)
   assert.ok(defaultThreshold(64_000) > 0.5)
   // Degenerate windows never fire on the first turn.
@@ -225,11 +226,11 @@ test("the default arm point follows the documented compaction buffer", () => {
   assert.equal(defaultThreshold(0), THRESHOLD)
 })
 
-test("a small window arms earlier than a flat 78%", () => {
+test("a small window arms earlier than a flat 70%", () => {
   const s = createState()
   s.limit = 64_000
 
-  // 78% of 64k is 49.9k, but compaction starts at 48k (64k - 16k buffer).
+  // 70% of 64k is 44.8k, but compaction starts at 48k (64k - 16k buffer).
   assert.deepEqual(step(s, 46_000, "tool-calls"), ["steerSynthetic"])
   assert.equal(s.phase, "done")
 })

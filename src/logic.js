@@ -1,7 +1,7 @@
 // Pure wrap-up state machine. No I/O: the plugin feeds events in and runs the
 // returned actions.
 
-export const THRESHOLD = 0.78
+export const THRESHOLD = 0.7
 
 // OpenCode documents its compaction window as "the model's input limit, capped
 // at its context limit". Using `context` alone over-estimates the window on
@@ -15,14 +15,17 @@ export function windowOf(limit) {
 }
 
 // `compaction.buffer` defaults to 15% of the window with a 16k floor, and the
-// handoff needs room of its own on top of that. Deriving the fraction keeps 78%
-// on 200k and 1M windows (the cases measured live) while giving small windows a
-// usable runway instead of a flat percentage that leaves 7k tokens.
+// handoff needs room of its own on top of that. Measured live on a 200k window:
+// compaction fired at 84% (168k), and the old 22% margin put the notice at 78%
+// (156k) — 12k tokens, two to four minutes at the observed burn rate. A margin
+// equal to the buffer gives the notice as much room as compaction keeps in
+// reserve: 70% on 200k and 1M windows, so 30k tokens (5-10 minutes) on 200k.
+// Below roughly 60k there is no room for both, so the floor keeps a small
+// window from firing on turn one.
 export function defaultThreshold(window) {
   if (!window || window <= 0) return THRESHOLD
   const buffer = Math.max(window * 0.15, 16_000)
-  const margin = Math.max(window * 0.07, 12_000)
-  // Below roughly 60k there is no room for both, so do not fire on turn one.
+  const margin = Math.max(window * 0.15, 12_000)
   return Math.min(0.95, Math.max(0.5, (window - buffer - margin) / window))
 }
 
@@ -149,6 +152,9 @@ export function reduce(state, event, actions = []) {
       if (!shouldArm(state.used, state.limit, threshold, state.minRemaining)) return actions
 
       state.phase = "done"
+      // Record what was used, so the notice quotes the same fraction that armed
+      // it instead of a hard-coded one.
+      state.armedAt = threshold
       // "tool-calls" means another model call is coming in this turn, so the
       // nudge can ride along inside the turn. Anything else ends the turn.
       actions.push(event.finish === "tool-calls" ? "steerSynthetic" : "queueSynthetic")
@@ -172,7 +178,7 @@ export function reduce(state, event, actions = []) {
     case "compaction.started":
     case "compaction.ended":
       // Compaction is the cycle boundary. If it preempted the turn, the nudge
-      // was never seen; do not send a late one. Start again from the next 78%.
+      // was never seen; do not send a late one. Start again from the next arm point.
       beginCycle(state)
       return actions
 
