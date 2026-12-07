@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { beginCycle, createState, defaultThreshold, reduce, shouldClear, THRESHOLD, windowOf } from "../src/logic.js"
+import { beginCycle, createState, defaultThreshold, reduce, shouldClear, THRESHOLD, trackPending, windowOf } from "../src/logic.js"
 
 const LIMIT = 200_000 // defaultThreshold(200k) is exactly THRESHOLD
 
@@ -48,6 +48,60 @@ test("a small remaining budget arms before the percentage does", () => {
   assert.ok(28_500 / s.limit < THRESHOLD)
   assert.deepEqual(step(s, 28_500, "stop"), ["queueSynthetic"])
   assert.equal(s.phase, "done")
+})
+
+test("pending age starts at the first pending request and holds", () => {
+  const s = createState()
+  assert.equal(s.pendingSince, 0)
+
+  const first = trackPending(s, { pendingChars: 12_000, now: 1_000_000 })
+  assert.equal(s.pendingSince, 1_000_000)
+  assert.equal(first.pendingAgeMinutes, 0)
+  assert.equal(first.burstRequests, 1)
+
+  // Later requests keep the original start: the batch is the same one.
+  const later = trackPending(s, { pendingChars: 14_000, now: 1_000_000 + 12 * 60_000 })
+  assert.equal(s.pendingSince, 1_000_000)
+  assert.equal(later.pendingAgeMinutes, 12)
+  assert.equal(later.burstRequests, 2)
+})
+
+test("a move reports the whole burst and resets the clock", () => {
+  const s = createState()
+  trackPending(s, { pendingChars: 20_000, now: 1_000_000 })
+  trackPending(s, { pendingChars: 31_000, now: 1_000_000 + 4 * 60_000 })
+
+  const moved = trackPending(s, { pendingChars: 0, moved: true, now: 1_000_000 + 7 * 60_000 })
+  assert.equal(moved.pendingAgeMinutes, 7)
+  // Two requests carried the batch, plus the one that moved it.
+  assert.equal(moved.burstRequests, 3)
+  assert.equal(s.pendingSince, 0)
+  assert.equal(s.pendingRequests, 0)
+
+  // The next batch starts its own clock and count.
+  const next = trackPending(s, { pendingChars: 9_000, now: 1_000_000 + 8 * 60_000 })
+  assert.equal(s.pendingSince, 1_000_000 + 8 * 60_000)
+  assert.equal(next.burstRequests, 1)
+})
+
+test("pending with nothing eligible clears the bookkeeping", () => {
+  const s = createState()
+  trackPending(s, { pendingChars: 20_000, now: 1_000_000 })
+
+  const empty = trackPending(s, { pendingChars: 0, now: 1_000_000 + 60_000 })
+  assert.equal(empty.pendingAgeMinutes, 0)
+  assert.equal(empty.burstRequests, 0)
+  assert.equal(s.pendingSince, 0)
+  assert.equal(s.pendingRequests, 0)
+})
+
+test("compaction restarts the pending clock", () => {
+  const s = createState()
+  trackPending(s, { pendingChars: 20_000, now: 1_000_000 })
+
+  event(s, "compaction.started")
+  assert.equal(s.pendingSince, 0)
+  assert.equal(s.pendingRequests, 0)
 })
 
 test("compaction bumps the nudge cycle", () => {

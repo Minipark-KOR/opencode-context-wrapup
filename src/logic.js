@@ -75,7 +75,38 @@ export function createState(config = {}) {
     nudges: config.nudges !== false,
     // Wall-clock of the last persisted change, used to notice an idle gap.
     updatedAt: 0,
+    // When tool output first started waiting below `clearAtLeast`, or 0. The age
+    // is only recorded (see trackPending): the batch still moves on size alone.
+    pendingSince: 0,
+    // Dispatches that have carried the current pending batch, reset when it
+    // moves. Recorded for the same reason as pendingSince.
+    pendingRequests: 0,
   }
+}
+
+// Measure how long the pending batch has waited and how many requests carried
+// it. Instrumentation only: `clearAtLeast` still decides when the boundary
+// moves. The age and burst length are persisted and logged so a flush rule can
+// be chosen from real cycles (where pending age lands, and whether flushing
+// saved more than the cache miss cost) instead of guessing. `now` is injectable
+// so this is testable without timers.
+export function trackPending(state, { pendingChars = 0, moved = false, now = Date.now() } = {}) {
+  if (moved) {
+    // The request that moved the boundary carried the batch too.
+    const pendingAgeMinutes = state.pendingSince ? (now - state.pendingSince) / 60_000 : 0
+    const burstRequests = state.pendingRequests + 1
+    state.pendingSince = 0
+    state.pendingRequests = 0
+    return { pendingAgeMinutes, burstRequests }
+  }
+  if (pendingChars > 0) {
+    if (!state.pendingSince) state.pendingSince = now
+    state.pendingRequests += 1
+    return { pendingAgeMinutes: (now - state.pendingSince) / 60_000, burstRequests: state.pendingRequests }
+  }
+  state.pendingSince = 0
+  state.pendingRequests = 0
+  return { pendingAgeMinutes: 0, burstRequests: 0 }
 }
 
 // Shared compaction boundary. The event path and the history-marker path must
@@ -88,6 +119,9 @@ export function beginCycle(state) {
   state.used = 0
   state.clearing = false
   state.clearedThrough = undefined
+  // The batch was measured against the old history; age starts over.
+  state.pendingSince = 0
+  state.pendingRequests = 0
   state.needRefresh = true
 }
 

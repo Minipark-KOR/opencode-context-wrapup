@@ -34,6 +34,8 @@ export function loadState(dir, sessionID) {
       limit: limit > 0 ? limit : undefined,
       compactionID: typeof parsed.compactionID === "string" ? parsed.compactionID : undefined,
       updatedAt: Math.max(0, number(parsed.updatedAt, 0)),
+      pendingSince: Math.max(0, number(parsed.pendingSince, 0)),
+      pendingRequests: Math.max(0, Math.floor(number(parsed.pendingRequests, 0))),
     }
   } catch {
     return undefined
@@ -59,6 +61,8 @@ export function saveState(dir, sessionID, state) {
         limit: state.limit,
         compactionID: state.compactionID,
         updatedAt: Date.now(),
+        pendingSince: state.pendingSince,
+        pendingRequests: state.pendingRequests,
       }),
     )
     renameSync(temporary, target)

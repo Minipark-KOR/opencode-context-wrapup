@@ -2,7 +2,7 @@ import { Plugin } from "@opencode/plugin"
 import { appendFileSync, existsSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
 
-import { beginCycle, createState, reduce, shouldClear, windowOf } from "./logic.js"
+import { beginCycle, createState, reduce, shouldClear, trackPending, windowOf } from "./logic.js"
 import { clearToolOutputs, compactionMarker, neutralizeStaleNudges, nudgeTag } from "./edit.js"
 import { resolveConfig } from "./config.js"
 import { forgetState, loadState, saveState } from "./store.js"
@@ -77,6 +77,9 @@ export default Plugin.define({
     const config = resolveConfig(ctx.options || {})
     const texts = messagesFor(config.language)
     const states = new Map()
+    // Dispatch -> the step it produces, so `dispatchResult` can report what a
+    // move cost in input tokens. Analysis only; never read back into a decision.
+    const awaiting = new Map()
     const controller = new AbortController()
     const registrations = []
 
@@ -231,6 +234,8 @@ export default Plugin.define({
       let cleared = 0
       let savedChars = 0
       let pendingChars = 0
+      let pendingAgeMinutes = 0
+      let burstRequests = 0
       if (config.toolClearing && s.root && shouldClear(s, config.clearAt, cold)) {
         // Latch for the rest of the cycle: the cleared request reports a size
         // below clearAt, and re-deciding on that would flip clearing off again.
@@ -238,6 +243,8 @@ export default Plugin.define({
           s.clearing = true
           persist(sessionID, s)
         }
+        const wasPendingSince = s.pendingSince
+        const wasPendingRequests = s.pendingRequests
         const result = clearToolOutputs(draft, {
           keepRecent: config.keepRecent,
           keepRecentChars: config.keepRecentTokens * 4,
@@ -248,15 +255,28 @@ export default Plugin.define({
         cleared = result.cleared
         savedChars = result.savedChars
         pendingChars = result.pendingChars
-        if (result.through !== s.clearedThrough) {
+        // Record only: the batch still moves on `clearAtLeast` alone.
+        const tracked = trackPending(s, { pendingChars, moved: cleared > 0 })
+        pendingAgeMinutes = tracked.pendingAgeMinutes
+        burstRequests = tracked.burstRequests
+        if (
+          result.through !== s.clearedThrough ||
+          s.pendingSince !== wasPendingSince ||
+          s.pendingRequests !== wasPendingRequests
+        ) {
           s.clearedThrough = result.through
           persist(sessionID, s)
         }
       }
 
       if (stale.neutralized || cleared || pendingChars) {
-        stats({ kind: "dispatch", sessionID, cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, cold, neutralized: stale.neutralized, cleared, savedChars, pendingChars })
-        debug(`dispatch ${sessionID} cycle=${s.cycle} cold=${cold} stale=${stale.neutralized} cleared=${cleared} saved=${savedChars}`)
+        const age = Number(pendingAgeMinutes.toFixed(1))
+        stats({ kind: "dispatch", sessionID, cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, cold, neutralized: stale.neutralized, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests })
+        // Pair this request with the step it produces, so the next
+        // `dispatchResult` line shows what the move actually cost in input
+        // tokens. Analysis only; it never feeds back into the decision.
+        awaiting.set(sessionID, { cycle: s.cycle, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests, at: Date.now() })
+        debug(`dispatch ${sessionID} cycle=${s.cycle} cold=${cold} stale=${stale.neutralized} cleared=${cleared} saved=${savedChars} pending=${pendingChars} pendingAge=${age}m burst=${burstRequests}`)
       }
     }
 
@@ -278,6 +298,7 @@ export default Plugin.define({
           const type = event.type.replace(/^session\./, "")
           if (type === "deleted") {
             states.delete(sessionID)
+            awaiting.delete(sessionID)
             forgetState(config.dataDir, sessionID)
             continue
           }
@@ -294,6 +315,30 @@ export default Plugin.define({
             debug(`${type} ${sessionID} used=${used} finish=${finish} -> ${actions.join(",") || "none"}`)
             if (type.startsWith("compaction.")) {
               stats({ kind: "compaction", source: "event", sessionID, type, cycle: s.cycle, usedBefore: before, limit: s.limit })
+            }
+            if (type === "step.ended") {
+              const sent = awaiting.get(sessionID)
+              if (sent) {
+                awaiting.delete(sessionID)
+                // Drop the pairing when compaction or a long gap makes it stale.
+                if (Date.now() - sent.at < 5 * 60_000) {
+                  const t = event.data?.tokens || {}
+                  stats({
+                    kind: "dispatchResult",
+                    sessionID,
+                    cycle: sent.cycle,
+                    cleared: sent.cleared,
+                    savedChars: sent.savedChars,
+                    pendingChars: sent.pendingChars,
+                    pendingAgeMinutes: sent.pendingAgeMinutes,
+                    burstRequests: sent.burstRequests,
+                    input: Number(t.input || 0),
+                    cacheRead: Number(t.cache?.read || 0),
+                    cacheWrite: Number(t.cache?.write || 0),
+                    output: Number(t.output || 0) + Number(t.reasoning || 0),
+                  })
+                }
+              }
             }
             for (const action of actions) await run(sessionID, s, action)
           } catch (error) {

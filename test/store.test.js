@@ -17,7 +17,7 @@ const withDir = (run) => {
 
 test("a saved state round-trips", () => {
   withDir((dir) => {
-    const state = { phase: "done", step: 4, cycle: 2, used: 161000, limit: 200000, compactionID: "msg_1", clearing: true, clearedThrough: "call-7" }
+    const state = { phase: "done", step: 4, cycle: 2, used: 161000, limit: 200000, compactionID: "msg_1", clearing: true, clearedThrough: "call-7", pendingSince: 1796636408312, pendingRequests: 3 }
     saveState(dir, "ses_test", state)
 
     const loaded = loadState(dir, "ses_test")
@@ -52,6 +52,8 @@ test("values are validated and clamped on load", () => {
       used: "high",
       limit: 0,
       compactionID: 42,
+      pendingSince: -5,
+      pendingRequests: -1,
     })
 
     const loaded = loadState(dir, "ses_test")
@@ -66,6 +68,8 @@ test("values are validated and clamped on load", () => {
       compactionID: undefined,
       clearing: false,
       clearedThrough: undefined,
+      pendingSince: 0,
+      pendingRequests: 0,
     })
   })
 })
