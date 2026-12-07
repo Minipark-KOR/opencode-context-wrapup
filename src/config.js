@@ -11,8 +11,10 @@ export const DEFAULTS = Object.freeze({
   // can cost more than the batch that triggered the move.
   keepRecentTokens: 10_000,
   // Characters that must become eligible before the clearing boundary moves.
-  // One bigger jump is cheaper than invalidating the prompt cache every turn.
-  clearAtLeast: 60_000,
+  // A move pays the fixed suffix once, then keeps the batch out of every later
+  // request; splitting the output into smaller batches reclaims earlier, while
+  // a larger batch re-reads less often. 30k suits a 200k window.
+  clearAtLeast: 30_000,
   minChars: 2_000,
   toolClearing: true,
   nudges: true,

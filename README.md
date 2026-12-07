@@ -55,7 +55,7 @@ object form to pass options:
 | `clearAt` | `0.6` | Share of the window at which old tool output is cleared |
 | `keepRecent` | `3` | Most newest tool results kept verbatim |
 | `keepRecentTokens` | `10000` | Size budget (estimated tokens, 4 chars each) for those newest results; `0` disables |
-| `clearAtLeast` | `60000` | New characters that must become eligible before the clearing boundary moves (protects the prompt cache; lower it on small windows) |
+| `clearAtLeast` | `30000` | New characters that must become eligible before the clearing boundary moves (protects the prompt cache; lower it on small windows) |
 | `minChars` | `2000` | Results shorter than this are never cleared |
 | `toolClearing` | `true` | Set `false` to keep full tool history |
 | `nudges` | `true` | Set `false` to disable the wrap-up notice |
@@ -185,20 +185,26 @@ reload that missed the events must still drop the previous cycle's clearing
 latch and watermark, otherwise the new cycle would begin clearing tool output
 at its first request instead of at `clearAt`.
 
-`clearAtLeast` is sized against the fixed suffix, not the batch. On a 200k
-window with `keepRecent: 3`, a 20k-character batch reclaimed 3.9k tokens and cost
-20.4k re-read tokens (break-even ~5 requests) because the newest three results
-alone were ~18k tokens: that suffix is re-read on every move no matter how small
-the batch. At 60k characters one move reclaims ~12k tokens for ~30k, a ~2.5
-request break-even, and 60k of new output costs ~30k of re-read instead of ~67k
-across three moves. Small windows should lower it.
+`clearAtLeast` trades one re-read for tokens kept out of every later request.
+A move costs the fixed suffix plus the batch (`S + B`) and then saves `B` per
+request until the next move. On a 200k window a 20k-character batch reclaimed
+3.9k tokens but re-read 20.4k, because the newest three results alone were ~18k
+tokens: that suffix is re-read on every move no matter how small the batch.
 
-That same measurement is why the suffix is capped by size as well as count.
-`keepRecentTokens` (default 10k, ~40k characters) keeps the newest results
-verbatim up to that budget and pushes the rest into the batch, so three large
-outputs stop inflating every move. The newest result is always kept even if it
-alone exceeds the budget — clearing what the model just received would be worse
-than the extra suffix.
+The suffix is therefore capped by size as well as count. `keepRecentTokens`
+(default 10k, ~40k characters) keeps the newest results verbatim up to that
+budget and pushes the rest into the batch, so three large outputs stop inflating
+every move. The newest result is always kept even if it alone exceeds the
+budget — clearing what the model just received would be worse than the extra
+suffix.
+
+With the suffix at ~10k tokens (`S`) a 30k-character batch (`B` ≈ 7.5k) breaks
+even after ~2.3 requests. New output accumulates a 30k batch in roughly 20
+requests, so two 30k moves per 60k of output cost one extra ~17.5k re-read but
+save the first 7.5k on ~20 requests (~150k) before the second move. Larger
+batches have fewer re-reads and a higher cache-hit rate, but keep those tokens
+in every prompt for longer; 30k is the balance for a 200k window. Lower it on
+small windows.
 
 Clearing invalidates the KV-cache prefix from the first cleared result: that one
 request shows more `input` and less `cache.read`, while the total context drops.
