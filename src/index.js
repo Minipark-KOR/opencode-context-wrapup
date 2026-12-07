@@ -298,7 +298,7 @@ export default {
         // Pair this request with the step it produces, so the next
         // `dispatchResult` line shows what the move actually cost in input
         // tokens. Analysis only; it never feeds back into the decision.
-        awaiting.set(sessionID, { cycle: s.cycle, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests, at: Date.now() })
+        awaiting.set(sessionID, { cycle: s.cycle, used: s.used, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests, at: Date.now() })
         debug(`dispatch ${sessionID} cycle=${s.cycle} cold=${cold} idle=${idleMinutes === null ? "-" : idleMinutes.toFixed(1)}m stale=${stale.neutralized} cleared=${cleared} saved=${savedChars} pending=${pendingChars} pendingAge=${age}m burst=${burstRequests}`)
       }
     }
@@ -372,6 +372,11 @@ export default {
                     kind: "dispatchResult",
                     sessionID,
                     cycle: sent.cycle,
+                    // The pre-move size, so the drop is visible in this line
+                    // instead of requiring a join with the `dispatch` line that
+                    // carries it. A result whose total did not fall by roughly
+                    // `savedChars / 3.4` belongs to a step sent before the move.
+                    usedBefore: sent.used,
                     cleared: sent.cleared,
                     savedChars: sent.savedChars,
                     pendingChars: sent.pendingChars,
