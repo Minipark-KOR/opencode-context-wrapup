@@ -128,6 +128,43 @@ test("neutralizeStaleNudges rewrites only older cycles", () => {
   assert.equal(plain.text, "unrelated")
 })
 
+// The regression: OpenCode renders the summary and the kept ~15k-token tail as
+// ONE user message, and that tail quotes the stale nudge. Replacing the whole
+// part with the notice deleted the summary and every kept message, so the first
+// request after compaction asked the model to continue a task that was no
+// longer in context (measured: 171,291 tokens -> 9,208).
+test("neutralizeStaleNudges never rewrites a checkpoint that quotes a stale nudge", () => {
+  const checkpoint = [
+    "<conversation-checkpoint>",
+    "The following is a summary and serialized record of earlier conversation.",
+    "<summary>",
+    "## Objective",
+    "- Finish the auth migration.",
+    "</summary>",
+    "<recent-context>",
+    `[User]: ${nudgeTag(0)} [context-wrapup] This session is near 78% of its context window.`,
+    "[Assistant]: Checking the callback handler now.",
+    "</recent-context>",
+    "</conversation-checkpoint>",
+  ].join("\n")
+  const part = { type: "text", text: checkpoint }
+
+  const result = neutralizeStaleNudges(wrapped(part), 3)
+
+  assert.equal(result.neutralized, 0)
+  assert.equal(part.text, checkpoint)
+  assert.equal(part.synthetic, undefined)
+})
+
+test("neutralizeStaleNudges leaves a tag that is quoted mid-text alone", () => {
+  const part = { type: "text", text: `The plugin sent ${nudgeTag(0)} earlier.` }
+
+  const result = neutralizeStaleNudges(wrapped(part), 3)
+
+  assert.equal(result.neutralized, 0)
+  assert.match(part.text, /The plugin sent/)
+})
+
 test("compactionMarker finds the summary message and its identity", () => {
   const messages = [
     { role: "user", id: "msg_user", content: [{ type: "text", text: "hello" }] },

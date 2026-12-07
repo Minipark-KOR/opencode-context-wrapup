@@ -108,6 +108,20 @@ Two independent sources are used:
 Because both sources can fire for the same compaction, `cycle` is a monotonic
 counter rather than an exact count — that is all the stale-nudge check needs.
 
+### Stale notices
+
+A notice queued when compaction preempted the turn is neutralised in the
+request instead of arriving late with a stale "78%" claim. That rewriting has
+to be surgical: a checkpoint is **one user message** that wraps the summary and
+the ~15k-token tail of recent messages, and that tail quotes the stale nudge.
+Replacing the whole text part therefore deletes the summary and the kept tail —
+all the previous work — in the first request after compaction. Neutralisation
+only rewrites a part that *is* a nudge (its text starts with the tag); a quoted
+tag stays as history, where the checkpoint already frames it as "not new
+instructions". Measured live: without the guard the first post-compaction
+request fell from 171,291 tokens to 9,208, and the model reported that no task
+was in context.
+
 ## Saved state
 
 Per-session state (`phase`, `cycle`, `used`, `limit`, last compaction id) is
@@ -287,7 +301,8 @@ race (two loads a few milliseconds apart) disposes itself when it finishes.
 ## Limitations
 
 - There is no plugin API to cancel a queued inbox item; late notices are
-  neutralised in the request instead.
+  neutralised in the request instead, and only when the part is the notice
+  itself — never the checkpoint that quotes it.
 - `cycle` can advance more than once per compaction (event plus history marker).
   It only ever grows, and that is all the stale check needs.
 - Compaction is recognised by the `<conversation-checkpoint>` sentinel in the

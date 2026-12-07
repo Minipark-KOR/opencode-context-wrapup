@@ -17,11 +17,13 @@ export const CLEAR_MARK = "[context-wrapup:cleared]"
 export const NUDGE_TAG = "[wrapup:"
 
 // Nudges carry the cycle they belong to. After compaction bumps the cycle, a
-// notice queued earlier is stale and must not claim "near 78%" again.
+// notice queued earlier is stale and must not claim "near 78%" again. It also
+// must not read as a task of its own: after compaction the task lives in the
+// checkpoint, not in this notice.
 export const OBSOLETE_TEXT = [
   "[wrapup] (obsolete) This notice was queued before the session was compacted,",
-  "so it no longer applies. Do not mention it.",
-  "Continue with the user's last instruction.",
+  "so it no longer applies. Do not treat it as the current task and do not mention it.",
+  "Continue the work described in the conversation above, or ask the user what to do next.",
 ].join(" ")
 
 export function nudgeTag(cycle) {
@@ -185,16 +187,35 @@ export function clearToolOutputs(
   }
 }
 
+// OpenCode stores a compaction as a *user* message that wraps the summary, and
+// the summary begins with a checkpoint sentinel. That message is the only
+// durable evidence a compaction happened: the events are missed when the
+// plugin instance is replaced, and the server log records nothing about it.
+export const COMPACTION_MARKS = ["<conversation-checkpoint>", "<conversation-summary>"]
+
+// A nudge is a message of its own: the tag leads it. The check is anchored so
+// the tag merely *appearing* somewhere does not make a text part a nudge — the
+// checkpoint quotes one in its `<recent-context>` tail.
+const NUDGE_HEAD = /^\s*\[wrapup:(\d+)\]/
+
 // Neutralise nudges from an older cycle (typically one queued when compaction
 // preempted the turn). Only the outgoing request changes, so the persisted
 // notice stays available if it is ever needed.
+//
+// Rewriting must be limited to a part that *is* a nudge. A checkpoint is one
+// user message that wraps the summary and the kept tail, and that tail quotes
+// the stale nudge, so an unanchored match on the whole part replaced the
+// checkpoint — summary and recent work included — with the three-line notice.
+// Measured live: the first request after compaction dropped from 171,291
+// tokens to 9,208, and the model correctly reported that no task was in context.
 export function neutralizeStaleNudges(messages, cycle) {
   let neutralized = 0
   for (const message of messages || []) {
     for (const part of partsOf(message)) {
       if (part?.type !== "text" || typeof part.text !== "string") continue
-      const found = cycleOf(part.text)
-      if (found === undefined || found >= cycle) continue
+      if (COMPACTION_MARKS.some((mark) => part.text.includes(mark))) continue
+      const head = NUDGE_HEAD.exec(part.text)
+      if (!head || Number(head[1]) >= cycle) continue
       part.text = OBSOLETE_TEXT
       part.synthetic = true
       neutralized += 1
@@ -202,12 +223,6 @@ export function neutralizeStaleNudges(messages, cycle) {
   }
   return { neutralized }
 }
-
-// OpenCode stores a compaction as a *user* message that wraps the summary, and
-// the summary begins with a checkpoint sentinel. That message is the only
-// durable evidence a compaction happened: the events are missed when the
-// plugin instance is replaced, and the server log records nothing about it.
-export const COMPACTION_MARKS = ["<conversation-checkpoint>", "<conversation-summary>"]
 
 // Identity of the newest compaction in the draft, or undefined. Only user
 // messages are inspected, so an assistant quoting the sentinel cannot match.
