@@ -1,0 +1,800 @@
+// Built from src/ by `npm run bundle`. Verifies with context-wrapup.js.sha256.
+
+// src/index.js
+import { appendFileSync, existsSync, mkdirSync as mkdirSync2 } from "node:fs";
+import { join as join3 } from "node:path";
+
+// src/logic.js
+var THRESHOLD = 0.78;
+function windowOf(limit) {
+  const input = limit?.input;
+  const context = limit?.context;
+  if (input > 0 && context > 0) return Math.min(input, context);
+  return input > 0 ? input : context;
+}
+function defaultThreshold(window) {
+  if (!window || window <= 0) return THRESHOLD;
+  const buffer = Math.max(window * 0.15, 16e3);
+  const margin = Math.max(window * 0.07, 12e3);
+  return Math.min(0.95, Math.max(0.5, (window - buffer - margin) / window));
+}
+var MIN_REMAINING = 12e3;
+var COLD_MARGIN = 0.05;
+function shouldClear(state, clearAt, cold = false) {
+  if (!state.limit || state.limit <= 0) return false;
+  if (state.clearing) return true;
+  const ratio = state.used / state.limit;
+  if (ratio >= clearAt) return true;
+  return cold && ratio >= clearAt - COLD_MARGIN;
+}
+function shouldArm(used, limit, threshold = THRESHOLD, minRemaining = MIN_REMAINING) {
+  if (!limit || limit <= 0) return false;
+  if (used >= limit * threshold) return true;
+  return limit - used <= minRemaining;
+}
+function createState(config = {}) {
+  return {
+    phase: "idle",
+    step: 0,
+    root: true,
+    limit: void 0,
+    used: 0,
+    // Bumped on every compaction. Nudges carry the cycle they were sent for,
+    // so a notice that survives into a newer cycle can be neutralised.
+    cycle: 0,
+    needRefresh: true,
+    // Once cleaning has started it stays on for the cycle. Deciding on the
+    // *cleared* size would turn it off again immediately (clear at 60% reports
+    // 57%), and the next uncleared request would jump back over the line,
+    // producing a visible 72% <-> 57% oscillation.
+    clearing: false,
+    // Undefined means "derive from the window", so a model switch or a window
+    // change does not keep a stale fraction.
+    threshold: config.threshold,
+    minRemaining: config.minRemaining ?? MIN_REMAINING,
+    nudges: config.nudges !== false,
+    // Wall-clock of the last persisted change, used to notice an idle gap.
+    updatedAt: 0,
+    // When tool output first started waiting below `clearAtLeast`, or 0. The age
+    // is only recorded (see trackPending): the batch still moves on size alone.
+    pendingSince: 0,
+    // Dispatches that have carried the current pending batch, reset when it
+    // moves. Recorded for the same reason as pendingSince.
+    pendingRequests: 0
+  };
+}
+function trackPending(state, { pendingChars = 0, moved = false, now = Date.now() } = {}) {
+  if (moved) {
+    const pendingAgeMinutes = state.pendingSince ? (now - state.pendingSince) / 6e4 : 0;
+    const burstRequests = state.pendingRequests + 1;
+    state.pendingSince = 0;
+    state.pendingRequests = 0;
+    return { pendingAgeMinutes, burstRequests };
+  }
+  if (pendingChars > 0) {
+    if (!state.pendingSince) state.pendingSince = now;
+    state.pendingRequests += 1;
+    return { pendingAgeMinutes: (now - state.pendingSince) / 6e4, burstRequests: state.pendingRequests };
+  }
+  state.pendingSince = 0;
+  state.pendingRequests = 0;
+  return { pendingAgeMinutes: 0, burstRequests: 0 };
+}
+function beginCycle(state) {
+  state.phase = "idle";
+  state.cycle += 1;
+  state.used = 0;
+  state.clearing = false;
+  state.clearedThrough = void 0;
+  state.pendingSince = 0;
+  state.pendingRequests = 0;
+  state.needRefresh = true;
+}
+function reduce(state, event, actions = []) {
+  switch (event.type) {
+    case "step.started":
+      if (state.needRefresh) {
+        state.needRefresh = false;
+        actions.push("refresh");
+      }
+      return actions;
+    case "step.ended": {
+      state.step += 1;
+      state.used = event.used ?? 0;
+      if (!state.root || !state.nudges) return actions;
+      if (state.phase !== "idle") return actions;
+      if (!state.limit) {
+        state.needRefresh = false;
+        actions.push("refresh");
+        return actions;
+      }
+      const threshold = state.threshold ?? defaultThreshold(state.limit);
+      if (!shouldArm(state.used, state.limit, threshold, state.minRemaining)) return actions;
+      state.phase = "done";
+      actions.push(event.finish === "tool-calls" ? "steerSynthetic" : "queueSynthetic");
+      return actions;
+    }
+    case "execution.succeeded":
+      state.needRefresh = true;
+      return actions;
+    case "model.selected":
+      state.needRefresh = true;
+      actions.push("refresh");
+      return actions;
+    case "compaction.started":
+    case "compaction.ended":
+      beginCycle(state);
+      return actions;
+    // step.failed / execution.failed / execution.interrupted and anything else
+    // neither spend nor refund the cycle.
+    default:
+      return actions;
+  }
+}
+
+// src/edit.js
+var CLEAR_MARK = "[context-wrapup:cleared]";
+var NUDGE_TAG = "[wrapup:";
+var OBSOLETE_TEXT = [
+  "[wrapup] (obsolete) This notice was queued before the session was compacted,",
+  "so it no longer applies. Do not treat it as the current task and do not mention it.",
+  "Continue the work described in the conversation above, or ask the user what to do next."
+].join(" ");
+function nudgeTag(cycle) {
+  return `${NUDGE_TAG}${cycle}]`;
+}
+function partsOf(message) {
+  if (!message || typeof message !== "object") return [];
+  if (Array.isArray(message.parts)) return message.parts;
+  if (Array.isArray(message.content)) return message.content;
+  if (typeof message.type === "string") return [message];
+  return [];
+}
+var INPUT_KEYS = ["command", "filePath", "path", "pattern", "url", "query", "description", "prompt"];
+var oneLine = (text, max) => {
+  const flat = String(text).replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max)}\u2026` : flat;
+};
+function describeInput(input) {
+  if (!input || typeof input !== "object") return "";
+  for (const key of INPUT_KEYS) {
+    const value = input[key];
+    if (typeof value === "string" && value.trim()) return `${key}=${oneLine(value, 60)}`;
+  }
+  return "";
+}
+var readOutput = (entry) => entry.legacy ? entry.part.state.output : entry.part.result?.value;
+var writeOutput = (entry, text) => {
+  if (entry.legacy) {
+    entry.part.state.output = text;
+  } else {
+    entry.part.result = { ...entry.part.result, type: "text", value: text };
+  }
+};
+function toolResults(messages) {
+  const calls = /* @__PURE__ */ new Map();
+  const found = [];
+  for (const message of messages || []) {
+    for (const part of partsOf(message)) {
+      if (part?.type === "tool-call") {
+        const id = part.toolCallId ?? part.id;
+        if (id) calls.set(id, part.input ?? part.args);
+        continue;
+      }
+      if (part?.type === "tool-result") {
+        if (typeof part.result?.value !== "string") continue;
+        found.push({ part, input: calls.get(part.id), name: part.name || part.toolName || "tool" });
+        continue;
+      }
+      if (part?.type === "tool" && part.state?.status === "completed" && typeof part.state.output === "string") {
+        found.push({ part, input: part.state.input, name: part.tool || "tool", legacy: true });
+      }
+    }
+  }
+  return found;
+}
+var entryID = (entry) => {
+  const part = entry.part;
+  return part?.id ?? part?.toolCallId ?? part?.callID ?? part?.state?.callID;
+};
+function clearToolOutputs(messages, { keepRecent = 3, keepRecentChars = 0, minChars = 2e3, clearAtLeast = 0, through } = {}) {
+  const results = toolResults(messages);
+  let end = Math.max(0, results.length - keepRecent);
+  if (keepRecentChars > 0 && results.length > 0) {
+    const size = (entry) => {
+      const value = readOutput(entry);
+      return typeof value === "string" ? value.length : 0;
+    };
+    let kept = 0;
+    for (let i = end; i < results.length; i += 1) kept += size(results[i]);
+    while (end < results.length - 1 && kept > keepRecentChars) {
+      kept -= size(results[end]);
+      end += 1;
+    }
+  }
+  let start = 0;
+  if (through !== void 0) {
+    const at = results.findIndex((entry) => entryID(entry) === through);
+    start = at >= 0 && at < end ? at + 1 : 0;
+  }
+  const rewrite = (entry) => {
+    const current = readOutput(entry);
+    if (typeof current !== "string") return 0;
+    if (current.startsWith(CLEAR_MARK) || current.length < minChars) return 0;
+    const hint = describeInput(entry.input);
+    const note = [
+      `${CLEAR_MARK} ${entry.name}${hint ? ` ${hint}` : ""}:`,
+      `${current.length} chars removed from this request.`,
+      "Re-run the tool if you need the output again."
+    ].join(" ");
+    writeOutput(entry, note);
+    return Math.max(0, current.length - note.length);
+  };
+  for (let i = 0; i < start; i += 1) rewrite(results[i]);
+  const batch = results.slice(start, end);
+  const pendingChars = batch.reduce((sum, entry) => {
+    const current = readOutput(entry);
+    if (typeof current !== "string" || current.startsWith(CLEAR_MARK) || current.length < minChars) return sum;
+    return sum + current.length;
+  }, 0);
+  const advance = batch.length > 0 && (clearAtLeast <= 0 || pendingChars >= clearAtLeast);
+  let cleared = 0;
+  let savedChars = 0;
+  if (advance) {
+    for (const entry of batch) {
+      const saved = rewrite(entry);
+      if (saved > 0) {
+        cleared += 1;
+        savedChars += saved;
+      }
+    }
+  }
+  return {
+    cleared,
+    savedChars,
+    pendingChars: advance ? 0 : pendingChars,
+    through: advance && entryID(batch[batch.length - 1]) || through,
+    results: results.length
+  };
+}
+var COMPACTION_MARKS = ["<conversation-checkpoint>", "<conversation-summary>"];
+var NUDGE_HEAD = /^\s*\[wrapup:(\d+)\]/;
+function neutralizeStaleNudges(messages, cycle) {
+  let neutralized = 0;
+  for (const message of messages || []) {
+    for (const part of partsOf(message)) {
+      if (part?.type !== "text" || typeof part.text !== "string") continue;
+      if (COMPACTION_MARKS.some((mark) => part.text.includes(mark))) continue;
+      const head = NUDGE_HEAD.exec(part.text);
+      if (!head || Number(head[1]) >= cycle) continue;
+      part.text = OBSOLETE_TEXT;
+      part.synthetic = true;
+      neutralized += 1;
+    }
+  }
+  return { neutralized };
+}
+function compactionMarker(messages) {
+  let marker;
+  for (const message of messages || []) {
+    if (message?.role !== "user") continue;
+    for (const part of partsOf(message)) {
+      if (part?.type !== "text" || typeof part.text !== "string") continue;
+      const head = part.text.slice(0, 200);
+      if (!COMPACTION_MARKS.some((mark) => head.includes(mark))) continue;
+      marker = message.id || part.id || head.slice(0, 64);
+    }
+  }
+  return marker;
+}
+
+// src/config.js
+import { homedir } from "node:os";
+import { join } from "node:path";
+var DEFAULTS = Object.freeze({
+  threshold: 0.78,
+  minRemaining: 12e3,
+  clearAt: 0.6,
+  // Minutes of idle before a request counts as cold. Anthropic's ephemeral
+  // cache lasts 5 minutes; the Zen/DeepSeek free path stayed warm at 20 and
+  // missed at 40, so 20/25/30/35 are the tested choices for that provider.
+  coldIdleMinutes: 5,
+  keepRecent: 3,
+  // Size budget for the newest results that stay verbatim, in estimated
+  // tokens (4 chars each). A move re-reads this suffix, so three large outputs
+  // can cost more than the batch that triggered the move.
+  keepRecentTokens: 1e4,
+  // Characters that must become eligible before the clearing boundary moves.
+  // A move pays the fixed suffix once, then keeps the batch out of every later
+  // request; splitting the output into smaller batches reclaims earlier, while
+  // a larger batch re-reads less often. 30k suits a 200k window.
+  clearAtLeast: 3e4,
+  minChars: 2e3,
+  toolClearing: true,
+  nudges: true,
+  language: "en",
+  debug: false,
+  stats: true
+});
+var ENV_KEYS = {
+  threshold: "CONTEXT_WRAPUP_THRESHOLD",
+  minRemaining: "CONTEXT_WRAPUP_MIN_REMAINING",
+  clearAt: "CONTEXT_WRAPUP_CLEAR_AT",
+  coldIdleMinutes: "CONTEXT_WRAPUP_COLD_IDLE_MINUTES",
+  keepRecent: "CONTEXT_WRAPUP_KEEP_RECENT",
+  keepRecentTokens: "CONTEXT_WRAPUP_KEEP_RECENT_TOKENS",
+  clearAtLeast: "CONTEXT_WRAPUP_CLEAR_AT_LEAST",
+  minChars: "CONTEXT_WRAPUP_MIN_CHARS",
+  toolClearing: "CONTEXT_WRAPUP_TOOL_CLEARING",
+  nudges: "CONTEXT_WRAPUP_NUDGES",
+  language: "CONTEXT_WRAPUP_LANGUAGE",
+  debug: "CONTEXT_WRAPUP_DEBUG",
+  stats: "CONTEXT_WRAPUP_STATS"
+};
+var number = (value, fallback) => {
+  if (value === void 0 || value === null || value === "") return fallback;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+};
+var bool = (value, fallback) => {
+  if (value === void 0 || value === null || value === "") return fallback;
+  if (typeof value === "boolean") return value;
+  return value === "1" || value === "true" || value === "yes";
+};
+var clamp = (value, low, high) => Math.min(high, Math.max(low, value));
+function defaultDataDir(env = process.env) {
+  const base = env.XDG_DATA_HOME || join(homedir(), ".local", "share");
+  return join(base, "opencode", "context-wrapup");
+}
+function resolveConfig(raw = {}, env = process.env) {
+  const source = (key) => {
+    if (raw[key] !== void 0) return raw[key];
+    const name = ENV_KEYS[key];
+    return name ? env[name] : void 0;
+  };
+  const explicit = source("threshold");
+  const threshold = explicit === void 0 || explicit === "" ? void 0 : clamp(number(explicit, DEFAULTS.threshold), 0.05, 0.99);
+  const clearAt = clamp(number(source("clearAt"), DEFAULTS.clearAt), 0, threshold ?? DEFAULTS.threshold);
+  return {
+    threshold,
+    minRemaining: Math.max(0, number(source("minRemaining"), DEFAULTS.minRemaining)),
+    clearAt,
+    coldIdleMinutes: clamp(number(source("coldIdleMinutes"), DEFAULTS.coldIdleMinutes), 1, 24 * 60),
+    keepRecent: Math.max(0, Math.floor(number(source("keepRecent"), DEFAULTS.keepRecent))),
+    keepRecentTokens: Math.max(0, Math.floor(number(source("keepRecentTokens"), DEFAULTS.keepRecentTokens))),
+    clearAtLeast: Math.max(0, Math.floor(number(source("clearAtLeast"), DEFAULTS.clearAtLeast))),
+    minChars: Math.max(0, Math.floor(number(source("minChars"), DEFAULTS.minChars))),
+    toolClearing: bool(source("toolClearing"), DEFAULTS.toolClearing),
+    nudges: bool(source("nudges"), DEFAULTS.nudges),
+    language: source("language") === "ko" ? "ko" : "en",
+    debug: bool(source("debug"), DEFAULTS.debug),
+    stats: bool(source("stats"), DEFAULTS.stats),
+    dataDir: raw.dataDir || env.CONTEXT_WRAPUP_DATA_DIR || defaultDataDir(env)
+  };
+}
+
+// src/instance.js
+var SLOT = /* @__PURE__ */ Symbol.for("opencode-context-wrapup.instance");
+var SEEN = /* @__PURE__ */ Symbol.for("opencode-context-wrapup.context-seen");
+function contextHookHandler(host = globalThis) {
+  return (event) => {
+    const token = host[SLOT];
+    if (!token || !token.active || typeof token.handleContext !== "function") return;
+    if (event && typeof event === "object") {
+      const seen = host[SEEN] || (host[SEEN] = /* @__PURE__ */ new WeakSet());
+      if (seen.has(event)) return;
+      seen.add(event);
+    }
+    token.handleContext(event);
+  };
+}
+function claimInstance(host = globalThis) {
+  const previous = host[SLOT];
+  const token = {
+    active: true,
+    dispose: void 0,
+    // The context hook registered by this load, for the owner's cleanup only.
+    hook: void 0,
+    // Set when this claim displaced a previous instance, for the debug log.
+    retiredPrevious: Boolean(previous),
+    retire() {
+      if (!this.active) return;
+      this.active = false;
+      if (typeof this.dispose === "function") {
+        try {
+          this.dispose();
+        } catch {
+        }
+      }
+    }
+  };
+  host[SLOT] = token;
+  if (previous && typeof previous.retire === "function") previous.retire();
+  return token;
+}
+function settleInstance(token, dispose, host = globalThis) {
+  token.dispose = dispose;
+  if (!token.active) {
+    try {
+      dispose();
+    } catch {
+    }
+    return false;
+  }
+  return true;
+}
+function releaseInstance(token, host = globalThis) {
+  token.active = false;
+  if (host[SLOT] !== token) return;
+  host[SLOT] = void 0;
+  if (token.hook && typeof token.hook.dispose === "function") {
+    try {
+      void token.hook.dispose();
+    } catch {
+    }
+  }
+}
+
+// src/store.js
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { join as join2 } from "node:path";
+var isObject = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+var number2 = (value, fallback) => Number.isFinite(value) ? value : fallback;
+function statePath(dir, sessionID) {
+  return join2(dir, "sessions", `${sessionID}.json`);
+}
+function loadState(dir, sessionID) {
+  try {
+    const parsed = JSON.parse(readFileSync(statePath(dir, sessionID), "utf8"));
+    if (!isObject(parsed)) return void 0;
+    const limit = number2(parsed.limit, 0);
+    return {
+      phase: typeof parsed.phase === "string" ? parsed.phase : "idle",
+      step: Math.max(0, Math.floor(number2(parsed.step, 0))),
+      cycle: Math.max(0, Math.floor(number2(parsed.cycle, 0))),
+      clearing: parsed.clearing === true,
+      clearedThrough: typeof parsed.clearedThrough === "string" ? parsed.clearedThrough : void 0,
+      used: Math.max(0, number2(parsed.used, 0)),
+      limit: limit > 0 ? limit : void 0,
+      compactionID: typeof parsed.compactionID === "string" ? parsed.compactionID : void 0,
+      updatedAt: Math.max(0, number2(parsed.updatedAt, 0)),
+      pendingSince: Math.max(0, number2(parsed.pendingSince, 0)),
+      pendingRequests: Math.max(0, Math.floor(number2(parsed.pendingRequests, 0)))
+    };
+  } catch {
+    return void 0;
+  }
+}
+function saveState(dir, sessionID, state) {
+  const target = statePath(dir, sessionID);
+  const temporary = `${target}.${process.pid}.tmp`;
+  try {
+    mkdirSync(join2(dir, "sessions"), { recursive: true });
+    writeFileSync(
+      temporary,
+      JSON.stringify({
+        phase: state.phase,
+        step: state.step,
+        cycle: state.cycle,
+        clearing: state.clearing === true,
+        clearedThrough: state.clearedThrough,
+        used: state.used,
+        limit: state.limit,
+        compactionID: state.compactionID,
+        updatedAt: Date.now(),
+        pendingSince: state.pendingSince,
+        pendingRequests: state.pendingRequests
+      })
+    );
+    renameSync(temporary, target);
+  } catch {
+    try {
+      unlinkSync(temporary);
+    } catch {
+    }
+  }
+}
+function forgetState(dir, sessionID) {
+  try {
+    unlinkSync(statePath(dir, sessionID));
+  } catch {
+  }
+}
+
+// src/tokens.js
+function usedTokens(tokens) {
+  const t = tokens || {};
+  return Number(t.input || 0) + Number(t.output || 0) + Number(t.reasoning || 0) + Number(t.cache?.read || 0) + Number(t.cache?.write || 0);
+}
+
+// src/index.js
+var EN = {
+  steer: (tag) => [
+    nudgeTag(tag),
+    "[context-wrapup] This session is near 78% of its context window.",
+    "Do not start new work. Finish the task you are on now.",
+    "Then, in your final message:",
+    "1) briefly report what you just finished,",
+    "2) ask the user whether to write the handoff and end the session, or keep working.",
+    "When the user agrees, write the handoff with three short sections: Decisions, Open questions, Next steps.",
+    "Do not write the handoff until the user answers."
+  ].join("\n"),
+  queue: (tag) => [
+    nudgeTag(tag),
+    "[context-wrapup] This session is near 78% of its context window and the turn just ended.",
+    "In your next message, briefly report the result of the work you just finished,",
+    "then ask the user whether to write the handoff and end the session, or keep working.",
+    "When the user agrees, write the handoff with three short sections: Decisions, Open questions, Next steps.",
+    "Do not write the handoff until the user answers."
+  ].join(" ")
+};
+var KO = {
+  steer: (tag) => [
+    nudgeTag(tag),
+    "[context-wrapup] \uC774 \uC138\uC158\uC740 \uCEE8\uD14D\uC2A4\uD2B8 \uCC3D\uC758 78%\uC5D0 \uAC00\uAE5D\uC2B5\uB2C8\uB2E4.",
+    "\uC0C8 \uC791\uC5C5\uC744 \uC2DC\uC791\uD558\uC9C0 \uB9D0\uACE0, \uC9C0\uAE08 \uD558\uB358 \uC791\uC5C5\uC744 \uB05D\uB0B4\uC138\uC694.",
+    "\uADF8\uB7F0 \uB2E4\uC74C \uB9C8\uC9C0\uB9C9 \uBA54\uC2DC\uC9C0\uC5D0\uC11C:",
+    "1) \uBC29\uAE08 \uB05D\uB0B8 \uC77C\uC744 \uAC04\uB2E8\uD788 \uBCF4\uACE0\uD558\uACE0,",
+    "2) \uD578\uB4DC\uC624\uD504\uB97C \uC791\uC131\uD558\uACE0 \uC138\uC158\uC744 \uB05D\uB0BC\uC9C0, \uACC4\uC18D \uC791\uC5C5\uD560\uC9C0 \uC0AC\uC6A9\uC790\uC5D0\uAC8C \uBB3C\uC73C\uC138\uC694.",
+    "\uC0AC\uC6A9\uC790\uAC00 \uB3D9\uC758\uD558\uBA74 Decisions / Open questions / Next steps \uC138 \uC139\uC158\uC73C\uB85C \uC791\uC131\uD558\uC138\uC694.",
+    "\uC0AC\uC6A9\uC790\uAC00 \uB2F5\uD558\uAE30 \uC804\uC5D0\uB294 \uD578\uB4DC\uC624\uD504\uB97C \uC791\uC131\uD558\uC9C0 \uB9C8\uC138\uC694."
+  ].join("\n"),
+  queue: (tag) => [
+    nudgeTag(tag),
+    "[context-wrapup] \uC774 \uC138\uC158\uC740 \uCEE8\uD14D\uC2A4\uD2B8 \uCC3D\uC758 78%\uC5D0 \uAC00\uAE5D\uACE0 \uBC29\uAE08 \uD134\uC774 \uB05D\uB0AC\uC2B5\uB2C8\uB2E4.",
+    "\uB2E4\uC74C \uBA54\uC2DC\uC9C0\uC5D0\uC11C \uBC29\uAE08 \uB05D\uB0B8 \uC77C\uC758 \uACB0\uACFC\uB97C \uAC04\uB2E8\uD788 \uBCF4\uACE0\uD55C \uB4A4,",
+    "\uD578\uB4DC\uC624\uD504\uB97C \uC791\uC131\uD558\uACE0 \uC138\uC158\uC744 \uB05D\uB0BC\uC9C0, \uACC4\uC18D \uC791\uC5C5\uD560\uC9C0 \uC0AC\uC6A9\uC790\uC5D0\uAC8C \uBB3C\uC73C\uC138\uC694.",
+    "\uC0AC\uC6A9\uC790\uAC00 \uB3D9\uC758\uD558\uBA74 Decisions / Open questions / Next steps \uC138 \uC139\uC158\uC73C\uB85C \uC791\uC131\uD558\uC138\uC694.",
+    "\uC0AC\uC6A9\uC790\uAC00 \uB2F5\uD558\uAE30 \uC804\uC5D0\uB294 \uD578\uB4DC\uC624\uD504\uB97C \uC791\uC131\uD558\uC9C0 \uB9C8\uC138\uC694."
+  ].join(" ")
+};
+var messagesFor = (language) => language === "ko" ? KO : EN;
+var EVENT_TYPES = [
+  "session.step.started",
+  "session.step.ended",
+  "session.step.failed",
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+  "session.model.selected",
+  "session.compaction.started",
+  "session.compaction.ended",
+  "session.deleted"
+];
+var index_default = {
+  id: "context-wrapup",
+  async setup(ctx) {
+    const slot = claimInstance();
+    const config = resolveConfig(ctx.options || {});
+    const texts = messagesFor(config.language);
+    const states = /* @__PURE__ */ new Map();
+    const awaiting = /* @__PURE__ */ new Map();
+    const startedAt = /* @__PURE__ */ new Map();
+    const controller = new AbortController();
+    try {
+      mkdirSync2(config.dataDir, { recursive: true });
+    } catch {
+    }
+    const debugFile = join3(config.dataDir, "debug.log");
+    const statsFile = join3(config.dataDir, "stats.jsonl");
+    const debug = (message) => {
+      if (!config.debug && !existsSync(debugFile)) return;
+      try {
+        appendFileSync(debugFile, `${(/* @__PURE__ */ new Date()).toISOString()} ${message}
+`);
+      } catch {
+      }
+    };
+    const stats = (entry) => {
+      if (!config.stats) return;
+      try {
+        appendFileSync(statsFile, `${JSON.stringify({ t: (/* @__PURE__ */ new Date()).toISOString(), ...entry })}
+`);
+      } catch {
+      }
+    };
+    debug(`loaded opencode=${ctx.app?.version} dataDir=${config.dataDir}`);
+    if (slot.retiredPrevious) debug("retired the previous instance left by a reload");
+    const state = (sessionID) => {
+      let s = states.get(sessionID);
+      if (!s) {
+        s = createState({
+          threshold: config.threshold,
+          minRemaining: config.minRemaining,
+          nudges: config.nudges
+        });
+        const saved = loadState(config.dataDir, sessionID);
+        if (saved) Object.assign(s, saved);
+        states.set(sessionID, s);
+      }
+      return s;
+    };
+    const persist = (sessionID, s) => {
+      s.updatedAt = Date.now();
+      saveState(config.dataDir, sessionID, s);
+    };
+    const refresh = async (sessionID, s) => {
+      try {
+        const info = await ctx.session.get({ sessionID });
+        s.root = !info.parentID;
+        let model;
+        if (info.model) {
+          const ref = info.model;
+          const listed = await ctx.model.list();
+          const models = Array.isArray(listed) ? listed : listed?.data ?? [];
+          model = models.find(
+            (m) => m.providerID === ref.providerID && (m.id === ref.id || m.modelID === ref.id)
+          );
+        } else {
+          const fallback = await ctx.model.default({ directory: info.location?.directory });
+          model = fallback?.data ?? fallback;
+        }
+        const limit = windowOf(model?.limit);
+        s.limit = limit && limit > 0 ? limit : void 0;
+        debug(
+          `refresh ${sessionID} root=${s.root} model=${model?.id} context=${model?.limit?.context} input=${model?.limit?.input} window=${s.limit}`
+        );
+      } catch (error) {
+        debug(`refresh failed ${sessionID} ${String(error)}`);
+      }
+    };
+    const synthetic = async (sessionID, delivery, text) => {
+      try {
+        await ctx.session.synthetic({
+          sessionID,
+          description: "Context wrap-up",
+          delivery,
+          resume: true,
+          text
+        });
+      } catch (error) {
+        debug(`synthetic failed ${sessionID} ${delivery} ${String(error)}`);
+      }
+    };
+    const run = async (sessionID, s, action) => {
+      switch (action) {
+        case "refresh":
+          await refresh(sessionID, s);
+          return persist(sessionID, s);
+        case "steerSynthetic":
+          stats({ kind: "nudge", sessionID, delivery: "steer", cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null });
+          return synthetic(sessionID, "steer", texts.steer(s.cycle));
+        case "queueSynthetic":
+          stats({ kind: "nudge", sessionID, delivery: "queue", cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null });
+          return synthetic(sessionID, "queue", texts.queue(s.cycle));
+        default:
+          return void 0;
+      }
+    };
+    const onContext = (event) => {
+      const draft = event?.messages;
+      if (!Array.isArray(draft)) return;
+      const sessionID = event?.sessionID;
+      if (!sessionID) return;
+      const s = state(sessionID);
+      debug(`context ${sessionID} messages=${draft.length} root=${s.root} clearing=${s.clearing} used=${s.used}`);
+      const marker = compactionMarker(draft);
+      if (marker && marker !== s.compactionID) {
+        s.compactionID = marker;
+        beginCycle(s);
+        persist(sessionID, s);
+        stats({ kind: "compaction", source: "history", sessionID, cycle: s.cycle });
+        debug(`compaction observed ${sessionID} cycle=${s.cycle}`);
+      }
+      const cold = Date.now() - (s.updatedAt || 0) > config.coldIdleMinutes * 6e4;
+      const stale = neutralizeStaleNudges(draft, s.cycle);
+      let cleared = 0;
+      let savedChars = 0;
+      let pendingChars = 0;
+      let pendingAgeMinutes = 0;
+      let burstRequests = 0;
+      if (config.toolClearing && s.root && shouldClear(s, config.clearAt, cold)) {
+        if (!s.clearing) {
+          s.clearing = true;
+          persist(sessionID, s);
+        }
+        const wasPendingSince = s.pendingSince;
+        const wasPendingRequests = s.pendingRequests;
+        const result = clearToolOutputs(draft, {
+          keepRecent: config.keepRecent,
+          keepRecentChars: config.keepRecentTokens * 4,
+          minChars: config.minChars,
+          clearAtLeast: config.clearAtLeast,
+          through: s.clearedThrough
+        });
+        cleared = result.cleared;
+        savedChars = result.savedChars;
+        pendingChars = result.pendingChars;
+        const tracked = trackPending(s, { pendingChars, moved: cleared > 0 });
+        pendingAgeMinutes = tracked.pendingAgeMinutes;
+        burstRequests = tracked.burstRequests;
+        if (result.through !== s.clearedThrough || s.pendingSince !== wasPendingSince || s.pendingRequests !== wasPendingRequests) {
+          s.clearedThrough = result.through;
+          persist(sessionID, s);
+        }
+      }
+      if (stale.neutralized || cleared || pendingChars) {
+        const age = Number(pendingAgeMinutes.toFixed(1));
+        stats({ kind: "dispatch", sessionID, cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, cold, neutralized: stale.neutralized, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests });
+        awaiting.set(sessionID, { cycle: s.cycle, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests, at: Date.now() });
+        debug(`dispatch ${sessionID} cycle=${s.cycle} cold=${cold} stale=${stale.neutralized} cleared=${cleared} saved=${savedChars} pending=${pendingChars} pendingAge=${age}m burst=${burstRequests}`);
+      }
+    };
+    slot.handleContext = onContext;
+    const dispose = () => {
+      controller.abort();
+    };
+    if (!settleInstance(slot, dispose)) return () => {
+    };
+    try {
+      slot.hook = await ctx.session.hook("context", contextHookHandler());
+      debug("context hook installed");
+    } catch (error) {
+      debug(`context hook unavailable ${String(error)}`);
+    }
+    void (async () => {
+      try {
+        for await (const event of ctx.event.subscribe({ signal: controller.signal, types: EVENT_TYPES })) {
+          const sessionID = event.data?.sessionID;
+          if (!sessionID) continue;
+          const type = event.type.replace(/^session\./, "");
+          if (type === "deleted") {
+            states.delete(sessionID);
+            awaiting.delete(sessionID);
+            startedAt.delete(sessionID);
+            forgetState(config.dataDir, sessionID);
+            continue;
+          }
+          if (type === "step.started") startedAt.set(sessionID, Date.now());
+          const s = state(sessionID);
+          try {
+            const used = usedTokens(event.data?.tokens);
+            const finish = event.data?.finish;
+            const before = s.used;
+            const actions = reduce(s, { type, used, finish });
+            persist(sessionID, s);
+            debug(`${type} ${sessionID} used=${used} finish=${finish} -> ${actions.join(",") || "none"}`);
+            if (type.startsWith("compaction.")) {
+              stats({ kind: "compaction", source: "event", sessionID, type, cycle: s.cycle, usedBefore: before, limit: s.limit });
+            }
+            if (type === "step.ended") {
+              const sent = awaiting.get(sessionID);
+              if (sent && (startedAt.get(sessionID) || 0) > sent.at) {
+                awaiting.delete(sessionID);
+                if (Date.now() - sent.at < 5 * 6e4) {
+                  const t = event.data?.tokens || {};
+                  stats({
+                    kind: "dispatchResult",
+                    sessionID,
+                    cycle: sent.cycle,
+                    cleared: sent.cleared,
+                    savedChars: sent.savedChars,
+                    pendingChars: sent.pendingChars,
+                    pendingAgeMinutes: sent.pendingAgeMinutes,
+                    burstRequests: sent.burstRequests,
+                    input: Number(t.input || 0),
+                    cacheRead: Number(t.cache?.read || 0),
+                    cacheWrite: Number(t.cache?.write || 0),
+                    output: Number(t.output || 0) + Number(t.reasoning || 0)
+                  });
+                }
+              }
+            }
+            for (const action of actions) await run(sessionID, s, action);
+          } catch (error) {
+            debug(`handler error ${type} ${sessionID} ${String(error)}`);
+          }
+        }
+      } catch (error) {
+        debug(`loop ended ${String(error)}`);
+      }
+    })();
+    return () => {
+      releaseInstance(slot);
+      dispose();
+    };
+  }
+};
+export {
+  index_default as default
+};

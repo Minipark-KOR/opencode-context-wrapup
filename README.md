@@ -25,7 +25,27 @@ opencode plugin add github:Minipark-KOR/opencode-context-wrapup
 Or drop the directory into `~/.config/opencode/plugins/`. If you already have a
 local copy, remove it first — two plugins with the same id will conflict.
 
-Requires OpenCode **v2.x** (tested with 2.4.3).
+Requires OpenCode **v2.x** (tested with 2.4.3). The plugin imports only `node:*`
+builtins, so it also runs where packages cannot be installed.
+
+### Root-owned servers
+
+Some servers deny every package spec (`plugin.use: *` → deny, with an allowlist
+for `/etc/opencode/plugins/*`). Deploy the single-file bundle there:
+
+```sh
+npm run bundle                 # dist/context-wrapup.js + .sha256
+sha256sum -c dist/context-wrapup.js.sha256
+```
+
+1. root installs the file as `/etc/opencode/plugins/context-wrapup.js`
+2. a user or root config enables it by id: `"plugins": ["context-wrapup"]`
+
+A file in a config directory's `plugins/` folder is loaded directly, so the
+single file is enough. A configured **path to a file** is skipped by OpenCode —
+only directories are accepted as configured paths. Options still work through
+the object form (`{ "package": "/etc/opencode/plugins/context-wrapup.js",
+"options": { ... } }`) when the path is allowed by policy.
 
 ## Options
 

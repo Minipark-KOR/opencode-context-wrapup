@@ -1,4 +1,3 @@
-import { Plugin } from "@opencode/plugin"
 import { appendFileSync, existsSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
 
@@ -72,7 +71,11 @@ const EVENT_TYPES = [
 
 // Token accounting lives in ./tokens.js so the UI-parity rule is tested.
 
-export default Plugin.define({
+// A plain object, not `Plugin.define(...)`: that helper is an identity function,
+// and importing `@opencode/plugin` fails when the plugin is installed from a
+// config directory (measured on 2.4.2: ERR_MODULE_NOT_FOUND), which is the only
+// install channel a root-owned server config allows.
+export default {
   id: "context-wrapup",
   async setup(ctx) {
     // Claim the process-wide slot before anything awaits: a reload can start a
@@ -388,4 +391,4 @@ export default Plugin.define({
       dispose()
     }
   },
-})
+}

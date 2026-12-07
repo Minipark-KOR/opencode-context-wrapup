@@ -1,6 +1,6 @@
 {
   "name": "opencode-context-wrapup",
-  "version": "0.10.6",
+  "version": "0.11.0",
   "description": "OpenCode plugin: offers a handoff before auto-compaction and clears old tool output to reclaim context.",
   "type": "module",
   "exports": {
@@ -8,11 +8,13 @@
   },
   "files": [
     "src",
+    "dist",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "bundle": "node scripts/bundle.mjs"
   },
   "keywords": [
     "opencode",
@@ -28,10 +30,10 @@
     "type": "git",
     "url": "git+https://github.com/Minipark-KOR/opencode-context-wrapup.git"
   },
-  "dependencies": {
-    "@opencode/plugin": ">=2.0.0 <3"
-  },
   "engines": {
     "node": ">=20"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
   }
 }
