@@ -14,6 +14,30 @@
 
 const SLOT = Symbol.for("opencode-context-wrapup.instance")
 
+// The context hook is installed once per process and dispatches to whichever
+// instance currently holds the slot. Registering it per instance let a reload
+// race take the winner's hook down: both setups registered one, and the losing
+// instance's cleanup removed it.
+const HOOK = Symbol.for("opencode-context-wrapup.hook")
+
+export function installContextHook(register, host = globalThis) {
+  if (host[HOOK]) return host[HOOK]
+  const install = (async () => {
+    try {
+      return await register((event) => {
+        const token = host[SLOT]
+        if (token && typeof token.handleContext === "function") token.handleContext(event)
+      })
+    } catch {
+      // Let a later setup try again.
+      host[HOOK] = undefined
+      return undefined
+    }
+  })()
+  host[HOOK] = install
+  return install
+}
+
 export function claimInstance(host = globalThis) {
   const previous = host[SLOT]
   const token = {

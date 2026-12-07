@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { beginCycle, createState, reduce, shouldClear, trackPending, windowOf } from "./logic.js"
 import { clearToolOutputs, compactionMarker, neutralizeStaleNudges, nudgeTag } from "./edit.js"
 import { resolveConfig } from "./config.js"
-import { claimInstance, releaseInstance, settleInstance } from "./instance.js"
+import { claimInstance, installContextHook, releaseInstance, settleInstance } from "./instance.js"
 import { forgetState, loadState, saveState } from "./store.js"
 import { usedTokens } from "./tokens.js"
 
@@ -91,7 +91,6 @@ export default Plugin.define({
     const awaiting = new Map()
     const startedAt = new Map()
     const controller = new AbortController()
-    const registrations = []
 
     try {
       mkdirSync(config.dataDir, { recursive: true })
@@ -220,6 +219,7 @@ export default Plugin.define({
       // Create-or-restore: after a reload this is the first chance to see the
       // session, and a persisted cycle must not be lost.
       const s = state(sessionID)
+      debug(`context ${sessionID} messages=${draft.length} root=${s.root} clearing=${s.clearing} used=${s.used}`)
 
       // Compaction evidence that outlives the events: the summary is stored as
       // a user message, so a marker we have not seen means a new cycle. This
@@ -291,10 +291,13 @@ export default Plugin.define({
       }
     }
 
+    // The hook is installed once per process and dispatches to whichever
+    // instance holds the slot. Registering it per instance let a reload race
+    // take the winner's hook down when the loser cleaned up.
+    slot.handleContext = onContext
     try {
-      const registration = await ctx.session.hook("context", onContext)
-      if (registration?.dispose) registrations.push(registration)
-      debug("context hook registered")
+      await installContextHook((handler) => ctx.session.hook("context", handler))
+      debug("context hook installed")
     } catch (error) {
       // Older runtimes may not expose the hook; the nudge still works without it.
       debug(`context hook unavailable ${String(error)}`)
@@ -302,13 +305,6 @@ export default Plugin.define({
 
     const dispose = () => {
       controller.abort()
-      for (const registration of registrations) {
-        try {
-          void registration.dispose()
-        } catch {
-          // Already gone.
-        }
-      }
     }
 
     // A newer setup may have claimed the slot while this one was starting; if
