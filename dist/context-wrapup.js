@@ -20,6 +20,9 @@ function defaultThreshold(window) {
 }
 var MIN_REMAINING = 12e3;
 var COLD_MARGIN = 0.05;
+function isCold(idleMinutes, thresholdMinutes) {
+  return idleMinutes !== null && idleMinutes !== void 0 && idleMinutes > thresholdMinutes;
+}
 function shouldClear(state, clearAt, cold = false) {
   if (!state.limit || state.limit <= 0) return false;
   if (state.clearing) return true;
@@ -296,10 +299,16 @@ var DEFAULTS = Object.freeze({
   threshold: 0.7,
   minRemaining: 12e3,
   clearAt: 0.6,
-  // Minutes of idle before a request counts as cold. Anthropic's ephemeral
-  // cache lasts 5 minutes; the Zen/DeepSeek free path stayed warm at 20 and
-  // missed at 40, so 20/25/30/35 are the tested choices for that provider.
-  coldIdleMinutes: 5,
+  // Minutes of idle before a request counts as cold. The flag only widens the
+  // clearing window by COLD_MARGIN, so it trades one suffix re-read either way:
+  // too short clears into a warm cache, too long skips the clear that would
+  // have been free because the request already pays a full read. Measured over
+  // 29,121 requests on the Zen/DeepSeek free path: requests were >=99%
+  // cache-read through 30 minutes of idle (0 misses in the 20-30 minute
+  // bucket), then 31% missed at 30-40 minutes, 53% at 40-60 and 94% beyond two
+  // hours. Anthropic's ephemeral cache is 5 minutes and has its own TTL, so
+  // set it explicitly there instead of relying on this default.
+  coldIdleMinutes: 30,
   keepRecent: 3,
   // Size budget for the newest results that stay verbatim, in estimated
   // tokens (4 chars each). A move re-reads this suffix, so three large outputs
@@ -683,7 +692,8 @@ var index_default = {
         stats({ kind: "compaction", source: "history", sessionID, cycle: s.cycle });
         debug(`compaction observed ${sessionID} cycle=${s.cycle}`);
       }
-      const cold = Date.now() - (s.updatedAt || 0) > config.coldIdleMinutes * 6e4;
+      const idleMinutes = s.updatedAt ? (Date.now() - s.updatedAt) / 6e4 : null;
+      const cold = isCold(idleMinutes, config.coldIdleMinutes);
       const stale = neutralizeStaleNudges(draft, s.cycle);
       let cleared = 0;
       let savedChars = 0;
@@ -717,9 +727,9 @@ var index_default = {
       }
       if (stale.neutralized || cleared || pendingChars) {
         const age = Number(pendingAgeMinutes.toFixed(1));
-        stats({ kind: "dispatch", sessionID, cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, cold, neutralized: stale.neutralized, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests });
+        stats({ kind: "dispatch", sessionID, cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, cold, idleMinutes: idleMinutes === null ? null : Number(idleMinutes.toFixed(1)), neutralized: stale.neutralized, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests });
         awaiting.set(sessionID, { cycle: s.cycle, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests, at: Date.now() });
-        debug(`dispatch ${sessionID} cycle=${s.cycle} cold=${cold} stale=${stale.neutralized} cleared=${cleared} saved=${savedChars} pending=${pendingChars} pendingAge=${age}m burst=${burstRequests}`);
+        debug(`dispatch ${sessionID} cycle=${s.cycle} cold=${cold} idle=${idleMinutes === null ? "-" : idleMinutes.toFixed(1)}m stale=${stale.neutralized} cleared=${cleared} saved=${savedChars} pending=${pendingChars} pendingAge=${age}m burst=${burstRequests}`);
       }
     };
     slot.handleContext = onContext;

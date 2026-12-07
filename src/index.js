@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
 
-import { beginCycle, createState, defaultThreshold, reduce, shouldClear, trackPending, windowOf } from "./logic.js"
+import { beginCycle, createState, defaultThreshold, isCold, reduce, shouldClear, trackPending, windowOf } from "./logic.js"
 import { clearToolOutputs, compactionMarker, neutralizeStaleNudges, nudgeTag } from "./edit.js"
 import { resolveConfig } from "./config.js"
 import { claimInstance, contextHookHandler, releaseInstance, settleInstance } from "./instance.js"
@@ -247,7 +247,11 @@ export default {
       // A long pause may mean the provider cache is gone: this request already
       // pays a full read, so clear now instead of on the next request, after
       // the cache has been rebuilt. See coldIdleMinutes in config.js.
-      const cold = Date.now() - (s.updatedAt || 0) > config.coldIdleMinutes * 60_000
+      // `updatedAt` is the last event, and the context hook runs before the
+      // `step.started` that opens a new turn, so this measures the real pause.
+      // A fresh state has no timestamp; it is not a long pause.
+      const idleMinutes = s.updatedAt ? (Date.now() - s.updatedAt) / 60_000 : null
+      const cold = isCold(idleMinutes, config.coldIdleMinutes)
 
       const stale = neutralizeStaleNudges(draft, s.cycle)
       let cleared = 0
@@ -290,12 +294,12 @@ export default {
 
       if (stale.neutralized || cleared || pendingChars) {
         const age = Number(pendingAgeMinutes.toFixed(1))
-        stats({ kind: "dispatch", sessionID, cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, cold, neutralized: stale.neutralized, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests })
+        stats({ kind: "dispatch", sessionID, cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, cold, idleMinutes: idleMinutes === null ? null : Number(idleMinutes.toFixed(1)), neutralized: stale.neutralized, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests })
         // Pair this request with the step it produces, so the next
         // `dispatchResult` line shows what the move actually cost in input
         // tokens. Analysis only; it never feeds back into the decision.
         awaiting.set(sessionID, { cycle: s.cycle, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests, at: Date.now() })
-        debug(`dispatch ${sessionID} cycle=${s.cycle} cold=${cold} stale=${stale.neutralized} cleared=${cleared} saved=${savedChars} pending=${pendingChars} pendingAge=${age}m burst=${burstRequests}`)
+        debug(`dispatch ${sessionID} cycle=${s.cycle} cold=${cold} idle=${idleMinutes === null ? "-" : idleMinutes.toFixed(1)}m stale=${stale.neutralized} cleared=${cleared} saved=${savedChars} pending=${pendingChars} pendingAge=${age}m burst=${burstRequests}`)
       }
     }
 

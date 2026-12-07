@@ -81,7 +81,7 @@ object form to pass options:
 | `threshold` | derived | Share of the window that triggers the notice; omit to derive it from `compaction.buffer` (0.70 on 160k, 200k and 1M windows) |
 | `minRemaining` | `12000` | Also trigger when fewer tokens than this remain |
 | `clearAt` | `0.6` | Share of the window at which old tool output is cleared |
-| `coldIdleMinutes` | `5` | Idle minutes before a request counts as cold; 30 is the measured choice for Zen/DeepSeek (28 warm, 30 cold), 5 for Anthropic |
+| `coldIdleMinutes` | `30` | Idle minutes before a request counts as cold; 30 matches the measured Zen/DeepSeek cache lifetime, and Anthropic's 5-minute cache should set `5` |
 | `keepRecent` | `3` | Most newest tool results kept verbatim |
 | `keepRecentTokens` | `10000` | Size budget (estimated tokens, 4 chars each) for those newest results; `0` disables |
 | `clearAtLeast` | `30000` | New characters that must become eligible before the clearing boundary moves (protects the prompt cache; lower it on small windows) |
@@ -279,15 +279,21 @@ When the last request is older than `coldIdleMinutes`, the plugin treats it as
 cold and clears up to 5 points early.
 
 The right value is the provider's cache lifetime, not a universal constant.
-Anthropic's ephemeral cache is 5 minutes; 5 is the default. A Zen/DeepSeek free
-session measured with a 45,696-token fixed prefix stayed warm at 10, 20, 25m49s
-and 28m41s, then missed at 30m09s (the small shared system prefix stayed warm
-because other sessions refresh it). Use 20, 25, 30 or 35 for that path. 28 is
-still warm; **30 is the smallest measured cold point and matches a ~30-minute
-TTL**, so it is the recommended value. 35 is more conservative. 25 is
-defensible if you often return between 25 and 30 minutes: a missed cold start
-re-reads the whole prompt, while a warm false positive re-reads only the batch
-and suffix.
+Measuring 29,121 requests (excluding the ones the plugin itself edited, since
+those miss by construction) locates the boundary: the median request read at
+least 99% of its prompt from cache through 30 minutes of idle, and none of the
+23 requests in the 20-30 minute bucket missed. Then 31% missed at 30-40 minutes,
+53% at 40-60, 57% at one to two hours and 94% beyond two hours. **30 is that
+boundary, so it is the default.** Anthropic's ephemeral cache is 5 minutes;
+set `coldIdleMinutes: 5` there, because the default would skip the pre-emptive
+clear on a cache that is already gone.
+
+The flag is a small trade in either direction — it moves the clearing window by
+5 points (55-60%) — so a wrong value costs about one re-read of the batch and
+suffix, not the whole prompt. Erring low pays that read while the cache is
+still warm; erring high skips the clear that would have been free because the
+request already pays a full read. Measure before changing it: a single clear
+looks like a cache expiry, because clearing invalidates the prefix itself.
 
 Turning clearing off mid-session shows what it was carrying. The draft returns
 to the full history, so every result the plugin had been hiding comes back at
@@ -305,7 +311,8 @@ below the window while the stored history is much larger.
 Written to `${XDG_DATA_HOME:-~/.local/share}/opencode/context-wrapup/`:
 
 - `stats.jsonl`: one JSON line per `nudge`, `compaction`, and `dispatch`
-  (with `used`, `limit`, `ratio`, `cold`, `neutralized`, `cleared`,
+  (with `used`, `limit`, `ratio`, `cold`, `idleMinutes` — the pause that earned
+  the cold flag — `neutralized`, `cleared`,
   `savedChars`, `pendingChars` — output that is eligible but waiting for the
   next batch — `pendingAgeMinutes` and `burstRequests`, how long that batch has
   waited and how many requests carried it).

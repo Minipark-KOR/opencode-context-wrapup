@@ -5,10 +5,16 @@ export const DEFAULTS = Object.freeze({
   threshold: 0.7,
   minRemaining: 12_000,
   clearAt: 0.6,
-  // Minutes of idle before a request counts as cold. Anthropic's ephemeral
-  // cache lasts 5 minutes; the Zen/DeepSeek free path stayed warm at 20 and
-  // missed at 40, so 20/25/30/35 are the tested choices for that provider.
-  coldIdleMinutes: 5,
+  // Minutes of idle before a request counts as cold. The flag only widens the
+  // clearing window by COLD_MARGIN, so it trades one suffix re-read either way:
+  // too short clears into a warm cache, too long skips the clear that would
+  // have been free because the request already pays a full read. Measured over
+  // 29,121 requests on the Zen/DeepSeek free path: requests were >=99%
+  // cache-read through 30 minutes of idle (0 misses in the 20-30 minute
+  // bucket), then 31% missed at 30-40 minutes, 53% at 40-60 and 94% beyond two
+  // hours. Anthropic's ephemeral cache is 5 minutes and has its own TTL, so
+  // set it explicitly there instead of relying on this default.
+  coldIdleMinutes: 30,
   keepRecent: 3,
   // Size budget for the newest results that stay verbatim, in estimated
   // tokens (4 chars each). A move re-reads this suffix, so three large outputs

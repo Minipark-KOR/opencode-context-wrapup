@@ -2,9 +2,19 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import { resolveConfig } from "../src/config.js"
+import { isCold } from "../src/logic.js"
 
-test("cold idle defaults to five minutes for Anthropic", () => {
-  assert.equal(resolveConfig({}, {}).coldIdleMinutes, 5)
+test("cold idle defaults to the measured Zen/DeepSeek cache lifetime", () => {
+  // 29,121 requests measured: >=99% cache-read through 30 minutes, then 31%
+  // missed at 30-40. Anthropic's 5-minute cache opts out explicitly.
+  assert.equal(resolveConfig({}, {}).coldIdleMinutes, 30)
+})
+
+test("a fresh state or a restored snapshot is not a cold pause", () => {
+  assert.equal(isCold(null, 30), false)
+  assert.equal(isCold(undefined, 30), false)
+  assert.equal(isCold(0.2, 30), false)
+  assert.equal(isCold(31, 30), true)
 })
 
 test("cold idle accepts the measured Zen/DeepSeek choices", () => {

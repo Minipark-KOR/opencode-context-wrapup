@@ -39,6 +39,13 @@ export const MIN_REMAINING = 12_000
 // lifetime (5 minutes for Anthropic, longer for Zen/DeepSeek).
 export const COLD_MARGIN = 0.05
 
+// A state restored from a snapshot written by an older version has no
+// timestamp, and neither has a brand-new one; neither is a long pause, so the
+// ratio keeps deciding. Kept pure so the boundary is testable.
+export function isCold(idleMinutes, thresholdMinutes) {
+  return idleMinutes !== null && idleMinutes !== undefined && idleMinutes > thresholdMinutes
+}
+
 export function shouldClear(state, clearAt, cold = false) {
   if (!state.limit || state.limit <= 0) return false
   if (state.clearing) return true
