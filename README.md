@@ -188,13 +188,20 @@ Clearing invalidates the KV-cache prefix from the first cleared result: that one
 request shows more `input` and less `cache.read`, while the total context drops.
 The draft is deterministic, so later requests re-form the cache.
 
+A long pause deletes the provider cache. Waiting for `clearAt` then puts the
+clear on the request *after* the cache has been rebuilt, and the same prefix is
+paid for twice (measured live: 74k extra input tokens). When the last persisted
+change is older than 5 minutes, the plugin treats the request as cold and clears
+up to 5 points early, while the request is already paying a full read.
+
 ## Diagnostics
 
 Written to `${XDG_DATA_HOME:-~/.local/share}/opencode/context-wrapup/`:
 
 - `stats.jsonl`: one JSON line per `nudge`, `compaction`, and `dispatch`
-  (with `used`, `limit`, `ratio`, `neutralized`, `cleared`, `savedChars`,
-  `pendingChars` — output that is eligible but waiting for the next batch).
+  (with `used`, `limit`, `ratio`, `cold`, `neutralized`, `cleared`,
+  `savedChars`, `pendingChars` — output that is eligible but waiting for the
+  next batch).
   A `compaction` line carries `source: "event" | "history"`; the event line also
   records `usedBefore`, i.e. the ratio the session reached before it compacted.
 - `sessions/`: the saved per-session state described above.

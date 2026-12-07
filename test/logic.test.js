@@ -209,6 +209,22 @@ test("clearing latches below its threshold so the size does not oscillate", () =
   assert.equal(shouldClear(s, 0.6), false)
 })
 
+test("a cold cache clears a little early instead of invalidating a warm one", () => {
+  const s = createState()
+  s.limit = 200_000
+  s.used = 112_000 // 56%: below clearAt, inside the 5% margin
+  assert.equal(shouldClear(s, 0.6), false)
+  assert.equal(shouldClear(s, 0.6, true), true)
+
+  s.used = 100_000 // 50%: outside the margin
+  assert.equal(shouldClear(s, 0.6, true), false)
+
+  // The cold flag cannot turn off a latched cycle.
+  s.clearing = true
+  s.used = 80_000
+  assert.equal(shouldClear(s, 0.6, false), true)
+})
+
 test("the history-marker boundary resets clearing and the watermark too", () => {
   const s = createState()
   s.limit = 200_000

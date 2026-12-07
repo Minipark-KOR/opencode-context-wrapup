@@ -20,7 +20,11 @@ test("a saved state round-trips", () => {
     const state = { phase: "done", step: 4, cycle: 2, used: 161000, limit: 200000, compactionID: "msg_1", clearing: true, clearedThrough: "call-7" }
     saveState(dir, "ses_test", state)
 
-    assert.deepEqual(loadState(dir, "ses_test"), state)
+    const loaded = loadState(dir, "ses_test")
+    // written by saveState, not part of the logical state
+    assert.ok(loaded.updatedAt > 0)
+    delete loaded.updatedAt
+    assert.deepEqual(loaded, state)
   })
 })
 
@@ -50,7 +54,10 @@ test("values are validated and clamped on load", () => {
       compactionID: 42,
     })
 
-    assert.deepEqual(loadState(dir, "ses_test"), {
+    const loaded = loadState(dir, "ses_test")
+    assert.ok(loaded.updatedAt > 0)
+    delete loaded.updatedAt
+    assert.deepEqual(loaded, {
       phase: "idle",
       step: 0,
       cycle: 2,

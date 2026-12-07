@@ -33,6 +33,7 @@ export function loadState(dir, sessionID) {
       used: Math.max(0, number(parsed.used, 0)),
       limit: limit > 0 ? limit : undefined,
       compactionID: typeof parsed.compactionID === "string" ? parsed.compactionID : undefined,
+      updatedAt: Math.max(0, number(parsed.updatedAt, 0)),
     }
   } catch {
     return undefined

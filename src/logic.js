@@ -30,10 +30,22 @@ export function defaultThreshold(window) {
 // Arm when fewer than this many tokens remain, whichever comes first.
 export const MIN_REMAINING = 12_000
 
-export function shouldClear(state, clearAt) {
+// A provider cache does not survive a long pause. When the first request after
+// one already pays a full read, waiting for `clearAt` puts the clear on the
+// *next* request, after the cache has been rebuilt — and pays for the same
+// prefix twice. Five minutes covers the measured cache gaps; the exact value
+// only matters near the threshold.
+export const COLD_IDLE_MS = 5 * 60_000
+export const COLD_MARGIN = 0.05
+
+export function shouldClear(state, clearAt, cold = false) {
   if (!state.limit || state.limit <= 0) return false
   if (state.clearing) return true
-  return state.used / state.limit >= clearAt
+  const ratio = state.used / state.limit
+  if (ratio >= clearAt) return true
+  // The cache is gone, so clearing now costs nothing extra. Clear a little
+  // before the threshold instead of invalidating the fresh cache next request.
+  return cold && ratio >= clearAt - COLD_MARGIN
 }
 
 export function shouldArm(used, limit, threshold = THRESHOLD, minRemaining = MIN_REMAINING) {
@@ -63,6 +75,8 @@ export function createState(config = {}) {
     threshold: config.threshold,
     minRemaining: config.minRemaining ?? MIN_REMAINING,
     nudges: config.nudges !== false,
+    // Wall-clock of the last persisted change, used to notice an idle gap.
+    updatedAt: 0,
   }
 }
 

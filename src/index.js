@@ -2,7 +2,7 @@ import { Plugin } from "@opencode/plugin"
 import { appendFileSync, existsSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
 
-import { beginCycle, createState, reduce, shouldClear, windowOf } from "./logic.js"
+import { COLD_IDLE_MS, beginCycle, createState, reduce, shouldClear, windowOf } from "./logic.js"
 import { clearToolOutputs, compactionMarker, neutralizeStaleNudges, nudgeTag } from "./edit.js"
 import { resolveConfig } from "./config.js"
 import { forgetState, loadState, saveState } from "./store.js"
@@ -125,6 +125,7 @@ export default Plugin.define({
     }
 
     const persist = (sessionID, s) => {
+      s.updatedAt = Date.now()
       saveState(config.dataDir, sessionID, s)
     }
 
@@ -221,11 +222,16 @@ export default Plugin.define({
         debug(`compaction observed ${sessionID} cycle=${s.cycle}`)
       }
 
+      // A long pause means the provider cache is gone: this request already
+      // pays a full read, so clear now instead of on the next request, after
+      // the cache has been rebuilt. See COLD_IDLE_MS in logic.js.
+      const cold = Date.now() - (s.updatedAt || 0) > COLD_IDLE_MS
+
       const stale = neutralizeStaleNudges(draft, s.cycle)
       let cleared = 0
       let savedChars = 0
       let pendingChars = 0
-      if (config.toolClearing && s.root && shouldClear(s, config.clearAt)) {
+      if (config.toolClearing && s.root && shouldClear(s, config.clearAt, cold)) {
         // Latch for the rest of the cycle: the cleared request reports a size
         // below clearAt, and re-deciding on that would flip clearing off again.
         if (!s.clearing) {
@@ -248,8 +254,8 @@ export default Plugin.define({
       }
 
       if (stale.neutralized || cleared || pendingChars) {
-        stats({ kind: "dispatch", sessionID, cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, neutralized: stale.neutralized, cleared, savedChars, pendingChars })
-        debug(`dispatch ${sessionID} cycle=${s.cycle} stale=${stale.neutralized} cleared=${cleared} saved=${savedChars}`)
+        stats({ kind: "dispatch", sessionID, cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, cold, neutralized: stale.neutralized, cleared, savedChars, pendingChars })
+        debug(`dispatch ${sessionID} cycle=${s.cycle} cold=${cold} stale=${stale.neutralized} cleared=${cleared} saved=${savedChars}`)
       }
     }
 
