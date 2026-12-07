@@ -140,7 +140,9 @@ only rewrites a part that *is* a nudge (its text starts with the tag); a quoted
 tag stays as history, where the checkpoint already frames it as "not new
 instructions". Measured live: without the guard the first post-compaction
 request fell from 171,291 tokens to 9,208, and the model reported that no task
-was in context.
+was in context. With the guard, the same session compacted at 152,382 tokens
+and the first request of the new cycle carried 34,036 — summary and kept tail
+intact, `neutralized=0` on every request after it.
 
 ## Saved state
 
