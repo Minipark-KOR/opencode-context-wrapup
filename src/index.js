@@ -54,12 +54,12 @@ const KO = {
     ].join(" "),
 }
 
-const messagesFor = (language) => (language === "ko" ? KO : EN)
+export const messagesFor = (language) => (language === "ko" ? KO : EN)
 
 // The notice quotes the fraction that armed it. `armedAt` is recorded by the
 // state machine when it fires; the derived value covers a state restored from a
 // snapshot written by an older version, which has no `armedAt`.
-const percentOf = (s) => Math.round((s.armedAt ?? s.threshold ?? defaultThreshold(s.limit ?? 0)) * 100)
+export const percentOf = (s) => Math.round((s.armedAt ?? s.threshold ?? defaultThreshold(s.limit ?? 0)) * 100)
 
 const EVENT_TYPES = [
   "session.step.started",

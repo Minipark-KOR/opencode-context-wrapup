@@ -30,6 +30,16 @@ test("crossing the arm point on a tool step sends A by steering", () => {
 
   assert.deepEqual(step(s, LIMIT * THRESHOLD, "tool-calls"), ["steerSynthetic"])
   assert.equal(s.phase, "done")
+  // The notice quotes this, so it must be the fraction that armed the turn.
+  assert.equal(s.armedAt, THRESHOLD)
+  assert.equal(Math.round(s.armedAt * 100), 70)
+})
+
+test("the quoted fraction follows the window, not a constant", () => {
+  const small = createState()
+  small.limit = 64_000
+  step(small, 64_000 * defaultThreshold(64_000), "stop")
+  assert.equal(Math.round(small.armedAt * 100), 56)
 })
 
 test("crossing the arm point on the last step sends B by queueing", () => {
