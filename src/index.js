@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { beginCycle, createState, reduce, shouldClear, trackPending, windowOf } from "./logic.js"
 import { clearToolOutputs, compactionMarker, neutralizeStaleNudges, nudgeTag } from "./edit.js"
 import { resolveConfig } from "./config.js"
-import { claimInstance, installContextHook, releaseInstance, settleInstance } from "./instance.js"
+import { claimInstance, releaseInstance, settleInstance } from "./instance.js"
 import { forgetState, loadState, saveState } from "./store.js"
 import { usedTokens } from "./tokens.js"
 
@@ -291,18 +291,6 @@ export default Plugin.define({
       }
     }
 
-    // The hook is installed once per process and dispatches to whichever
-    // instance holds the slot. Registering it per instance let a reload race
-    // take the winner's hook down when the loser cleaned up.
-    slot.handleContext = onContext
-    try {
-      await installContextHook((handler) => ctx.session.hook("context", handler))
-      debug("context hook installed")
-    } catch (error) {
-      // Older runtimes may not expose the hook; the nudge still works without it.
-      debug(`context hook unavailable ${String(error)}`)
-    }
-
     const dispose = () => {
       controller.abort()
     }
@@ -310,6 +298,23 @@ export default Plugin.define({
     // A newer setup may have claimed the slot while this one was starting; if
     // so the cleanup has already run and this instance must not begin work.
     if (!settleInstance(slot, dispose)) return () => {}
+
+    // Register on every load: OpenCode tears the previous registration down when
+    // it reloads the plugin, so a process-wide "already installed" flag left the
+    // plugin with no hook after its second reload (measured live: every request
+    // kept arriving without a `context` line while the event loop still ran).
+    // The handler is inert once this instance is retired, so a setup that lost
+    // the race cannot double-handle an event through a stale registration.
+    try {
+      slot.hook = await ctx.session.hook("context", (event) => {
+        if (!slot.active) return
+        onContext(event)
+      })
+      debug("context hook installed")
+    } catch (error) {
+      // Older runtimes may not expose the hook; the nudge still works without it.
+      debug(`context hook unavailable ${String(error)}`)
+    }
 
     void (async () => {
       try {

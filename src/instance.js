@@ -11,38 +11,23 @@
 // can race (two `loading plugin` lines four milliseconds apart), so a setup that
 // loses the slot does not just disappear: it disposes itself when it finishes,
 // because the token it holds is already inactive.
+//
+// The context hook is not shared through that slot. OpenCode tears a plugin's
+// hooks down when it reloads it, so a process-wide "already installed" flag
+// survived the teardown and left the plugin with no hook after its second
+// reload (measured live). Each load registers its own hook after it wins the
+// slot, and the handler is inert once its instance is retired: a load that
+// loses a race registers nothing.
 
 const SLOT = Symbol.for("opencode-context-wrapup.instance")
-
-// The context hook is installed once per process and dispatches to whichever
-// instance currently holds the slot. Registering it per instance let a reload
-// race take the winner's hook down: both setups registered one, and the losing
-// instance's cleanup removed it.
-const HOOK = Symbol.for("opencode-context-wrapup.hook")
-
-export function installContextHook(register, host = globalThis) {
-  if (host[HOOK]) return host[HOOK]
-  const install = (async () => {
-    try {
-      return await register((event) => {
-        const token = host[SLOT]
-        if (token && typeof token.handleContext === "function") token.handleContext(event)
-      })
-    } catch {
-      // Let a later setup try again.
-      host[HOOK] = undefined
-      return undefined
-    }
-  })()
-  host[HOOK] = install
-  return install
-}
 
 export function claimInstance(host = globalThis) {
   const previous = host[SLOT]
   const token = {
     active: true,
     dispose: undefined,
+    // The context hook registered by this load, for the owner's cleanup only.
+    hook: undefined,
     // Set when this claim displaced a previous instance, for the debug log.
     retiredPrevious: Boolean(previous),
     retire() {
@@ -82,5 +67,15 @@ export function settleInstance(token, dispose, host = globalThis) {
 // instance that may already hold it.
 export function releaseInstance(token, host = globalThis) {
   token.active = false
-  if (host[SLOT] === token) host[SLOT] = undefined
+  if (host[SLOT] !== token) return
+  host[SLOT] = undefined
+  // Only the current holder owns the live registration: a cleanup that arrives
+  // after a reload must not dispose the hook the new instance just made.
+  if (token.hook && typeof token.hook.dispose === "function") {
+    try {
+      void token.hook.dispose()
+    } catch {
+      // Already gone.
+    }
+  }
 }

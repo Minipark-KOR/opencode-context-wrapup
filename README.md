@@ -298,6 +298,15 @@ for hours. The plugin therefore keeps one instance per process: a new `setup()`
 retires the old one through a process-wide slot, and a setup that loses the
 race (two loads a few milliseconds apart) disposes itself when it finishes.
 
+The context hook is registered by each load **after** it wins the slot. The
+server tears a plugin's hooks down when it reloads it, so a process-wide
+"already installed" flag outlived that teardown and left the plugin with no
+`context` hook at all after its second reload — measured live, requests kept
+arriving with no `context` line while the event loop still ran, so clearing and
+the stale-notice check silently stopped. The handler is inert once its instance
+is retired, so a load that already registered and then lost the race cannot
+double-handle an event.
+
 ## Limitations
 
 - There is no plugin API to cancel a queued inbox item; late notices are
