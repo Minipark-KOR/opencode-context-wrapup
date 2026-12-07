@@ -149,7 +149,10 @@ percentage buffer `B`, use `threshold = 1 - B - 0.07` (e.g. `"20%"` → `0.73`,
 This is the same number and denominator the OpenCode UI shows, including
 `reasoning`, which the UI counts towards the window. Omitting it under-reports
 by exactly the step's reasoning tokens (seen live: 168,252 counted vs 168,662
-shown). The plugin reads per-step tokens from `session.step.ended`.
+shown). The plugin reads per-step tokens from `session.step.ended`. The formula
+reproduced the provider's numbers exactly on a compaction step: 226,653 input +
+74 output + 351 reasoning + 2,816 cache.read = 229,894, the same value the
+plugin reported.
 
 The denominator follows the session's model. `session.model.selected` refreshes
 it immediately (and the next step refreshes again, in case the switch had not
@@ -210,11 +213,25 @@ Clearing invalidates the KV-cache prefix from the first cleared result: that one
 request shows more `input` and less `cache.read`, while the total context drops.
 The draft is deterministic, so later requests re-form the cache.
 
-A long pause deletes the provider cache. Waiting for `clearAt` then puts the
+A long pause can delete the provider cache. Waiting for `clearAt` then puts the
 clear on the request *after* the cache has been rebuilt, and the same prefix is
-paid for twice (measured live: 74k extra input tokens). When the last persisted
-change is older than 5 minutes, the plugin treats the request as cold and clears
-up to 5 points early, while the request is already paying a full read.
+paid for twice (measured live after an overnight pause: 74k extra input tokens).
+When the last persisted change is older than 5 minutes, the plugin treats the
+request as cold and clears up to 5 points early. Five minutes matches Anthropic's
+ephemeral cache TTL; providers with longer-lived caches stay warm. Measured live
+here, a 5-minute gap still read 140,544 tokens from cache, so the early clear is
+a cheap hedge rather than proof of a miss.
+
+Turning clearing off mid-session shows what it was carrying. The draft returns
+to the full history, so every result the plugin had been hiding comes back at
+once: measured live, switching `toolClearing` off restored 222,078 characters
+(42 results, four batches) and took `used` from 160,017 to 229,894 (+69,877
+tokens, 3.18 characters/token), 115% of the 200k window. OpenCode then
+auto-compacted. The previous step was at 79%; compaction is checked after a
+step, so one large jump can skip past the 85% line. With clearing on, the same
+session had stayed at 156–160k (78–80%) and never compacted. Clearing is not
+only a cache optimization: on a long session it is what keeps the sent prompt
+below the window while the stored history is much larger.
 
 ## Diagnostics
 
@@ -224,8 +241,9 @@ Written to `${XDG_DATA_HOME:-~/.local/share}/opencode/context-wrapup/`:
   (with `used`, `limit`, `ratio`, `cold`, `neutralized`, `cleared`,
   `savedChars`, `pendingChars` — output that is eligible but waiting for the
   next batch).
-  A `compaction` line carries `source: "event" | "history"`; the event line also
-  records `usedBefore`, i.e. the ratio the session reached before it compacted.
+  A `compaction` line carries `source: "event" | "history"`; the
+  `compaction.started` line also records `usedBefore`, i.e. the ratio the
+  session reached before it compacted.
 - `sessions/`: the saved per-session state described above.
 - `debug.log`: only when `debug` is enabled or the file exists.
 
