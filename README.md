@@ -53,7 +53,7 @@ object form to pass options:
 | `threshold` | derived | Share of the window that triggers the notice; omit to derive it from `compaction.buffer` (0.78 on 200k and 1M windows) |
 | `minRemaining` | `12000` | Also trigger when fewer tokens than this remain |
 | `clearAt` | `0.6` | Share of the window at which old tool output is cleared |
-| `coldIdleMinutes` | `5` | Idle minutes before a request counts as cold; 30 is the measured choice for Zen/DeepSeek (25 still warm, 30 cold), 5 for Anthropic |
+| `coldIdleMinutes` | `5` | Idle minutes before a request counts as cold; 30 is the measured choice for Zen/DeepSeek (28 warm, 30 cold), 5 for Anthropic |
 | `keepRecent` | `3` | Most newest tool results kept verbatim |
 | `keepRecentTokens` | `10000` | Size budget (estimated tokens, 4 chars each) for those newest results; `0` disables |
 | `clearAtLeast` | `30000` | New characters that must become eligible before the clearing boundary moves (protects the prompt cache; lower it on small windows) |
@@ -222,13 +222,14 @@ cold and clears up to 5 points early.
 
 The right value is the provider's cache lifetime, not a universal constant.
 Anthropic's ephemeral cache is 5 minutes; 5 is the default. A Zen/DeepSeek free
-session measured with a 45,696-token fixed prefix stayed warm at 10, 20 and
-25m49s, then missed at 30m09s (the small shared system prefix stayed warm
-because other sessions refresh it). Use 20, 25, 30 or 35 for that path. 25 is
-still warm; **30 is the smallest measured cold point and the recommended
-value**. 35 is more conservative. 25 is defensible if you often return between
-25 and 30 minutes: a missed cold start re-reads the whole prompt, while a warm
-false positive re-reads only the batch and suffix.
+session measured with a 45,696-token fixed prefix stayed warm at 10, 20, 25m49s
+and 28m41s, then missed at 30m09s (the small shared system prefix stayed warm
+because other sessions refresh it). Use 20, 25, 30 or 35 for that path. 28 is
+still warm; **30 is the smallest measured cold point and matches a ~30-minute
+TTL**, so it is the recommended value. 35 is more conservative. 25 is
+defensible if you often return between 25 and 30 minutes: a missed cold start
+re-reads the whole prompt, while a warm false positive re-reads only the batch
+and suffix.
 
 Turning clearing off mid-session shows what it was carrying. The draft returns
 to the full history, so every result the plugin had been hiding comes back at
