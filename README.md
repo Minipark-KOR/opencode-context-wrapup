@@ -217,8 +217,9 @@ Nothing acts on it yet: the boundary still moves on size alone. The age and
 burst length are there so a time-based flush can be justified from real cycles —
 whether pending output regularly sits through a warm window, and whether
 clearing it saved more than the extra `input` the move cost. Each `dispatch`
-line is paired with the `dispatchResult` line for the step it produced, which
-carries that step's `input`, `cacheRead`, `cacheWrite`, and `output`.
+line is paired with the `dispatchResult` line for the next step — the request
+that actually carries the moved boundary — which reports that step's `input`,
+`cacheRead`, `cacheWrite`, and `output`.
 
 Clearing invalidates the KV-cache prefix from the first cleared result: that one
 request shows more `input` and less `cache.read`, while the total context drops.
@@ -261,9 +262,11 @@ Written to `${XDG_DATA_HOME:-~/.local/share}/opencode/context-wrapup/`:
   `savedChars`, `pendingChars` — output that is eligible but waiting for the
   next batch — `pendingAgeMinutes` and `burstRequests`, how long that batch has
   waited and how many requests carried it).
-  A `dispatch` line is followed by a `dispatchResult` line for the step it
-  produced, with that step's `input`, `cacheRead`, `cacheWrite`, and `output`,
-  which is what shows the cache miss a move costs.
+  A `dispatch` line is followed by a `dispatchResult` line for the step that
+  starts after it (the request that actually carries the moved boundary), with
+  that step's `input`, `cacheRead`, `cacheWrite`, and `output`, which is what
+  shows the cache miss a move costs. The hook runs while that request is being
+  assembled, so the step that ends first was sent before the move and is skipped.
   A `compaction` line carries `source: "event" | "history"`; the
   `compaction.started` line also records `usedBefore`, i.e. the ratio the
   session reached before it compacted.

@@ -81,9 +81,15 @@ export default Plugin.define({
     const config = resolveConfig(ctx.options || {})
     const texts = messagesFor(config.language)
     const states = new Map()
-    // Dispatch -> the step it produces, so `dispatchResult` can report what a
-    // move cost in input tokens. Analysis only; never read back into a decision.
+    // Dispatch -> the step it affects. The context hook runs while the next
+    // request is assembled, a few milliseconds *before* the step that just
+    // completed reports its tokens, so the step that ends first was sent
+    // before the move. Measured live: dispatch at 10:25:24.330 with
+    // cleared=20, the step ending 3ms later reported 120,377 tokens (no clear),
+    // and the next step reported 96,296. Pair only with a step that started
+    // after the dispatch.
     const awaiting = new Map()
+    const startedAt = new Map()
     const controller = new AbortController()
     const registrations = []
 
@@ -319,9 +325,11 @@ export default Plugin.define({
           if (type === "deleted") {
             states.delete(sessionID)
             awaiting.delete(sessionID)
+            startedAt.delete(sessionID)
             forgetState(config.dataDir, sessionID)
             continue
           }
+          if (type === "step.started") startedAt.set(sessionID, Date.now())
 
           const s = state(sessionID)
           try {
@@ -338,7 +346,10 @@ export default Plugin.define({
             }
             if (type === "step.ended") {
               const sent = awaiting.get(sessionID)
-              if (sent) {
+              // Only a step that began after the dispatch carries the moved
+              // boundary; the one that ends immediately after the hook was
+              // sent before it.
+              if (sent && (startedAt.get(sessionID) || 0) > sent.at) {
                 awaiting.delete(sessionID)
                 // Drop the pairing when compaction or a long gap makes it stale.
                 if (Date.now() - sent.at < 5 * 60_000) {
