@@ -30,12 +30,10 @@ export function defaultThreshold(window) {
 // Arm when fewer than this many tokens remain, whichever comes first.
 export const MIN_REMAINING = 12_000
 
-// A provider cache does not survive a long pause. When the first request after
-// one already pays a full read, waiting for `clearAt` puts the clear on the
-// *next* request, after the cache has been rebuilt — and pays for the same
-// prefix twice. Five minutes covers the measured cache gaps; the exact value
-// only matters near the threshold.
-export const COLD_IDLE_MS = 5 * 60_000
+// When a request looks cold, clearing starts this far below `clearAt` instead
+// of waiting for the next request to rebuild the cache. The idle threshold
+// itself is `coldIdleMinutes` in config.js: it depends on the provider's cache
+// lifetime (5 minutes for Anthropic, longer for Zen/DeepSeek).
 export const COLD_MARGIN = 0.05
 
 export function shouldClear(state, clearAt, cold = false) {

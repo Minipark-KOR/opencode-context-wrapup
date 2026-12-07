@@ -53,6 +53,7 @@ object form to pass options:
 | `threshold` | derived | Share of the window that triggers the notice; omit to derive it from `compaction.buffer` (0.78 on 200k and 1M windows) |
 | `minRemaining` | `12000` | Also trigger when fewer tokens than this remain |
 | `clearAt` | `0.6` | Share of the window at which old tool output is cleared |
+| `coldIdleMinutes` | `5` | Idle minutes before a request counts as cold; use 20/25/30/35 for the measured Zen/DeepSeek cache, 5 for Anthropic |
 | `keepRecent` | `3` | Most newest tool results kept verbatim |
 | `keepRecentTokens` | `10000` | Size budget (estimated tokens, 4 chars each) for those newest results; `0` disables |
 | `clearAtLeast` | `30000` | New characters that must become eligible before the clearing boundary moves (protects the prompt cache; lower it on small windows) |
@@ -216,11 +217,16 @@ The draft is deterministic, so later requests re-form the cache.
 A long pause can delete the provider cache. Waiting for `clearAt` then puts the
 clear on the request *after* the cache has been rebuilt, and the same prefix is
 paid for twice (measured live after an overnight pause: 74k extra input tokens).
-When the last persisted change is older than 5 minutes, the plugin treats the
-request as cold and clears up to 5 points early. Five minutes matches Anthropic's
-ephemeral cache TTL; providers with longer-lived caches stay warm. Measured live
-here, a 5-minute gap still read 140,544 tokens from cache, so the early clear is
-a cheap hedge rather than proof of a miss.
+When the last request is older than `coldIdleMinutes`, the plugin treats it as
+cold and clears up to 5 points early.
+
+The right value is the provider's cache lifetime, not a universal constant.
+Anthropic's ephemeral cache is 5 minutes; 5 is the default. A Zen/DeepSeek free
+session measured with a 45,696-token fixed prefix stayed warm at 10 and 20
+minutes, then missed at 40 (the small shared system prefix stayed warm because
+other sessions refresh it). Use 20, 25, 30 or 35 for that path: 20 is the last
+measured hit, 35 the most conservative, and 30 the midpoint. Set the value to a
+gap you have actually seen hit, not the first gap you expect to miss.
 
 Turning clearing off mid-session shows what it was carrying. The draft returns
 to the full history, so every result the plugin had been hiding comes back at

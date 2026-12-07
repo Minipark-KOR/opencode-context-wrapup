@@ -5,6 +5,10 @@ export const DEFAULTS = Object.freeze({
   threshold: 0.78,
   minRemaining: 12_000,
   clearAt: 0.6,
+  // Minutes of idle before a request counts as cold. Anthropic's ephemeral
+  // cache lasts 5 minutes; the Zen/DeepSeek free path stayed warm at 20 and
+  // missed at 40, so 20/25/30/35 are the tested choices for that provider.
+  coldIdleMinutes: 5,
   keepRecent: 3,
   // Size budget for the newest results that stay verbatim, in estimated
   // tokens (4 chars each). A move re-reads this suffix, so three large outputs
@@ -27,6 +31,7 @@ const ENV_KEYS = {
   threshold: "CONTEXT_WRAPUP_THRESHOLD",
   minRemaining: "CONTEXT_WRAPUP_MIN_REMAINING",
   clearAt: "CONTEXT_WRAPUP_CLEAR_AT",
+  coldIdleMinutes: "CONTEXT_WRAPUP_COLD_IDLE_MINUTES",
   keepRecent: "CONTEXT_WRAPUP_KEEP_RECENT",
   keepRecentTokens: "CONTEXT_WRAPUP_KEEP_RECENT_TOKENS",
   clearAtLeast: "CONTEXT_WRAPUP_CLEAR_AT_LEAST",
@@ -78,6 +83,7 @@ export function resolveConfig(raw = {}, env = process.env) {
     threshold,
     minRemaining: Math.max(0, number(source("minRemaining"), DEFAULTS.minRemaining)),
     clearAt,
+    coldIdleMinutes: clamp(number(source("coldIdleMinutes"), DEFAULTS.coldIdleMinutes), 1, 24 * 60),
     keepRecent: Math.max(0, Math.floor(number(source("keepRecent"), DEFAULTS.keepRecent))),
     keepRecentTokens: Math.max(0, Math.floor(number(source("keepRecentTokens"), DEFAULTS.keepRecentTokens))),
     clearAtLeast: Math.max(0, Math.floor(number(source("clearAtLeast"), DEFAULTS.clearAtLeast))),

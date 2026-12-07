@@ -2,7 +2,7 @@ import { Plugin } from "@opencode/plugin"
 import { appendFileSync, existsSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
 
-import { COLD_IDLE_MS, beginCycle, createState, reduce, shouldClear, windowOf } from "./logic.js"
+import { beginCycle, createState, reduce, shouldClear, windowOf } from "./logic.js"
 import { clearToolOutputs, compactionMarker, neutralizeStaleNudges, nudgeTag } from "./edit.js"
 import { resolveConfig } from "./config.js"
 import { forgetState, loadState, saveState } from "./store.js"
@@ -222,10 +222,10 @@ export default Plugin.define({
         debug(`compaction observed ${sessionID} cycle=${s.cycle}`)
       }
 
-      // A long pause means the provider cache is gone: this request already
+      // A long pause may mean the provider cache is gone: this request already
       // pays a full read, so clear now instead of on the next request, after
-      // the cache has been rebuilt. See COLD_IDLE_MS in logic.js.
-      const cold = Date.now() - (s.updatedAt || 0) > COLD_IDLE_MS
+      // the cache has been rebuilt. See coldIdleMinutes in config.js.
+      const cold = Date.now() - (s.updatedAt || 0) > config.coldIdleMinutes * 60_000
 
       const stale = neutralizeStaleNudges(draft, s.cycle)
       let cleared = 0
