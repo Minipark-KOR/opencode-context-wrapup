@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { beginCycle, createState, reduce, shouldClear, trackPending, windowOf } from "./logic.js"
 import { clearToolOutputs, compactionMarker, neutralizeStaleNudges, nudgeTag } from "./edit.js"
 import { resolveConfig } from "./config.js"
+import { claimInstance, releaseInstance, settleInstance } from "./instance.js"
 import { forgetState, loadState, saveState } from "./store.js"
 import { usedTokens } from "./tokens.js"
 
@@ -74,6 +75,9 @@ const EVENT_TYPES = [
 export default Plugin.define({
   id: "context-wrapup",
   async setup(ctx) {
+    // Claim the process-wide slot before anything awaits: a reload can start a
+    // second setup a few milliseconds later, and only the newest may run.
+    const slot = claimInstance()
     const config = resolveConfig(ctx.options || {})
     const texts = messagesFor(config.language)
     const states = new Map()
@@ -109,6 +113,7 @@ export default Plugin.define({
     }
 
     debug(`loaded opencode=${ctx.app?.version} dataDir=${config.dataDir}`)
+    if (slot.retiredPrevious) debug("retired the previous instance left by a reload")
 
     const state = (sessionID) => {
       let s = states.get(sessionID)
@@ -289,6 +294,21 @@ export default Plugin.define({
       debug(`context hook unavailable ${String(error)}`)
     }
 
+    const dispose = () => {
+      controller.abort()
+      for (const registration of registrations) {
+        try {
+          void registration.dispose()
+        } catch {
+          // Already gone.
+        }
+      }
+    }
+
+    // A newer setup may have claimed the slot while this one was starting; if
+    // so the cleanup has already run and this instance must not begin work.
+    if (!settleInstance(slot, dispose)) return () => {}
+
     void (async () => {
       try {
         for await (const event of ctx.event.subscribe({ signal: controller.signal, types: EVENT_TYPES })) {
@@ -351,14 +371,8 @@ export default Plugin.define({
     })()
 
     return () => {
-      controller.abort()
-      for (const registration of registrations) {
-        try {
-          void registration.dispose()
-        } catch {
-          // Already gone.
-        }
-      }
+      releaseInstance(slot)
+      dispose()
     }
   },
 })

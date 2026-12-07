@@ -270,6 +270,17 @@ Written to `${XDG_DATA_HOME:-~/.local/share}/opencode/context-wrapup/`:
 - `sessions/`: the saved per-session state described above.
 - `debug.log`: only when `debug` is enabled or the file exists.
 
+## Reloads
+
+OpenCode 2.4.3 hot-reloads the config for any CLI command that touches the
+server (`plugin list`, `plugin check`, `plugin update`, `reload`): watchers
+stop, the plugin is loaded again, watchers start. The previous instance is not
+disposed, so its event subscription keeps running — measured live, every
+`step.ended` was handled twice after one reload and three times after two more,
+for hours. The plugin therefore keeps one instance per process: a new `setup()`
+retires the old one through a process-wide slot, and a setup that loses the
+race (two loads a few milliseconds apart) disposes itself when it finishes.
+
 ## Limitations
 
 - There is no plugin API to cancel a queued inbox item; late notices are
