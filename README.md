@@ -320,11 +320,12 @@ Written to `${XDG_DATA_HOME:-~/.local/share}/opencode/context-wrapup/`:
   starts after it (the request that actually carries the moved boundary), with
   that step's `input`, `cacheRead`, `cacheWrite`, and `output`, which is what
   shows the cache miss a move costs, next to `usedBefore` — the size at
-  dispatch. The drop is `usedBefore - (input + cacheRead + cacheWrite)`, so a
-  result whose total did not fall by roughly `savedChars / 3.4` did not carry
-  the move and must not be read as its cost. The hook runs while that request is
-  being assembled, so the step that ends first was sent before the move and is
-  skipped.
+  dispatch. `usedBefore - (input + cacheRead + cacheWrite)` is the drop; it is
+  *at least* `savedChars / 3.4`, plus the previous step's own output and
+  reasoning, which ride into the next prompt. A drop that is missing or far
+  too small means the result did not carry the move and must not be read as its
+  cost. The hook runs while that request is being assembled, so the step that
+  ends first was sent before the move and is skipped.
   A `compaction` line carries `source: "event" | "history"`; the
   `compaction.started` line also records `usedBefore`, i.e. the ratio the
   session reached before it compacted.
