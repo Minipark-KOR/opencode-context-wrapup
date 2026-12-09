@@ -320,7 +320,7 @@ export default {
         // Pair this request with the step it produces, so the next
         // `dispatchResult` line shows what the move actually cost in input
         // tokens. Analysis only; it never feeds back into the decision.
-        awaiting.set(sessionID, { cycle: s.cycle, used: s.used, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests, stage: stage >= 0 ? stage : null, clearStage: s.clearStage, at: Date.now() })
+        awaiting.set(sessionID, { cycle: s.cycle, used: s.used, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests, stage: stage >= 0 ? stage : null, clearStage: s.clearStage, cold, idleMinutes: idleMinutes === null ? null : Number(idleMinutes.toFixed(1)), at: Date.now() })
         debug(`dispatch ${sessionID} cycle=${s.cycle} cold=${cold} idle=${idleMinutes === null ? "-" : idleMinutes.toFixed(1)}m stale=${stale.neutralized} stage=${stage} clearStage=${s.clearStage} cleared=${cleared} saved=${savedChars} pending=${pendingChars} pendingAge=${age}m burst=${burstRequests}`)
       }
     }
@@ -406,6 +406,11 @@ export default {
                     burstRequests: sent.burstRequests,
                     stage: sent.stage,
                     clearStage: sent.clearStage,
+                    // The cache state of the request before the move: without it
+                    // the result line cannot be priced (a warm read costs 2% of
+                    // the input it replaced).
+                    cold: sent.cold,
+                    idleMinutes: sent.idleMinutes,
                     input: Number(t.input || 0),
                     cacheRead: Number(t.cache?.read || 0),
                     cacheWrite: Number(t.cache?.write || 0),

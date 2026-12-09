@@ -173,6 +173,51 @@ test("a cold first stage clears a batch below the 5% floor", async () => {
   dispose()
 })
 
+test("a dispatch result records the cold flag of the request it follows", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "context-wrapup-"))
+  const sessionID = "ses_result"
+  const events = eventQueue()
+  const { ctx, hook } = ctxFor(dataDir, events)
+  ctx.options.stats = true
+  const dispose = await plugin.setup(ctx)
+  const contextHook = hook()
+
+  events.push({ type: "session.step.started", data: { sessionID } })
+  await tick()
+  events.push({
+    type: "session.step.ended",
+    data: { sessionID, tokens: { input: 62_000 }, finish: "stop" },
+  })
+  await tick()
+
+  const messages = [
+    {
+      role: "assistant",
+      parts: ["a", "b", "c", "d"].map((id) => toolPart(id, 20_000)),
+    },
+  ]
+  contextHook({ sessionID, messages })
+  await tick()
+
+  events.push({ type: "session.step.started", data: { sessionID } })
+  await tick()
+  events.push({
+    type: "session.step.ended",
+    data: { sessionID, tokens: { input: 60_000 }, finish: "stop" },
+  })
+  await tick()
+
+  const lines = (await readFile(join(dataDir, "stats.jsonl"), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line))
+  const result = lines.find((line) => line.kind === "dispatchResult")
+  assert.ok(result)
+  assert.equal(result.cold, false)
+  assert.equal(typeof result.idleMinutes, "number")
+  dispose()
+})
+
 test("the nudge fires once and closes the clear stages", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "context-wrapup-"))
   const sessionID = "ses_nudge"
