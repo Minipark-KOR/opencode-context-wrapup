@@ -36,3 +36,33 @@ test("an explicit option wins over the environment", () => {
   )
   assert.equal(config.coldIdleMinutes, 30)
 })
+
+test("clear stages default to 30% and 60%", () => {
+  assert.deepEqual(resolveConfig({}, {}).clearStages, [0.3, 0.6])
+})
+
+test("clear stages accept an array, a comma string, and clamp below the handoff", () => {
+  assert.deepEqual(resolveConfig({ clearStages: [0.5, 0.2] }, {}).clearStages, [0.2, 0.5])
+  assert.deepEqual(
+    resolveConfig({}, { CONTEXT_WRAPUP_CLEAR_STAGES: "0.25,0.55" }).clearStages,
+    [0.25, 0.55],
+  )
+  assert.deepEqual(
+    resolveConfig({ clearStages: [0.4, 0.9] }, { CONTEXT_WRAPUP_THRESHOLD: "0.7" }).clearStages,
+    [0.4, 0.7],
+  )
+})
+
+test("a legacy clearAt is one stage, not two", () => {
+  assert.deepEqual(resolveConfig({ clearAt: 0.5 }, {}).clearStages, [0.5])
+  assert.deepEqual(resolveConfig({}, { CONTEXT_WRAPUP_CLEAR_AT: "0.55" }).clearStages, [0.55])
+})
+
+test("handoff hint defaults to the project protocol", () => {
+  assert.match(resolveConfig({}, {}).handoffHint, /project's handoff protocol/i)
+})
+
+test("handoff hint reads an option and the environment", () => {
+  assert.equal(resolveConfig({ handoffHint: "custom" }, {}).handoffHint, "custom")
+  assert.equal(resolveConfig({}, { CONTEXT_WRAPUP_HANDOFF_HINT: "env" }).handoffHint, "env")
+})

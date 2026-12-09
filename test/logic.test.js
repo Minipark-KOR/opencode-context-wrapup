@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { beginCycle, createState, defaultThreshold, reduce, shouldClear, THRESHOLD, trackPending, windowOf } from "../src/logic.js"
+import { beginCycle, clearBudget, createState, defaultThreshold, migrateState, reduce, setWindow, shouldClear, THRESHOLD, trackPending, windowOf } from "../src/logic.js"
 
 const LIMIT = 200_000 // defaultThreshold(200k) is exactly THRESHOLD
 
@@ -252,50 +252,122 @@ test("an explicit threshold still overrides the derived one", () => {
   assert.deepEqual(step(s, 180_000, "tool-calls"), ["steerSynthetic"])
 })
 
-test("clearing latches below its threshold so the size does not oscillate", () => {
+test("clearing runs once at 30% and once at 60%, then stays quiet", () => {
   const s = createState()
   s.limit = 200_000
+  const stages = [0.3, 0.6]
 
-  s.used = 100_000 // 50%: quiet
-  assert.equal(shouldClear(s, 0.6), false)
+  s.used = 50_000 // 25%: quiet
+  assert.equal(shouldClear(s, stages), -1)
 
-  s.used = 151_000 // 75.5%: crossed the line
-  assert.equal(shouldClear(s, 0.6), true)
+  s.used = 61_000 // 30.5%: first stage
+  assert.equal(shouldClear(s, stages), 0)
+  s.clearStage = 1 // the caller advances after the batch moved
+  s.used = 100_000 // 50%: between stages, quiet
+  assert.equal(shouldClear(s, stages), -1)
 
-  // The cleared request reports 57%, but clearing must stay on; deciding on the
-  // cleared size would flip it off and the next request would jump back.
-  s.clearing = true
-  s.used = 114_000
-  assert.equal(shouldClear(s, 0.6), true)
-
-  // Compaction is the reset: a new cycle starts with a smaller window again.
-  event(s, "compaction.ended")
-  assert.equal(s.clearing, false)
-  assert.equal(shouldClear(s, 0.6), false)
+  s.used = 121_000 // 60.5%: second stage
+  assert.equal(shouldClear(s, stages), 1)
+  s.clearStage = 2
+  s.used = 150_000 // 75%: both stages done, quiet until compaction
+  assert.equal(shouldClear(s, stages), -1)
 })
 
-test("a cold cache clears a little early instead of invalidating a warm one", () => {
+test("clearing stops once the nudge is armed", () => {
   const s = createState()
   s.limit = 200_000
-  s.used = 112_000 // 56%: below clearAt, inside the 5% margin
-  assert.equal(shouldClear(s, 0.6), false)
-  assert.equal(shouldClear(s, 0.6, true), true)
+  s.used = 130_000 // 65%: the 60% stage is still pending
+  s.clearStage = 1
+  assert.equal(shouldClear(s, [0.3, 0.6]), 1)
+
+  s.phase = "done" // the nudge was delivered
+  assert.equal(shouldClear(s, [0.3, 0.6]), -1)
+})
+
+test("a cold cache arms the next stage five points early", () => {
+  const s = createState()
+  s.limit = 200_000
+  const stages = [0.3, 0.6]
+  s.clearStage = 1 // the 30% stage already moved
+
+  s.used = 112_000 // 56%: below 60%, inside the 5% margin
+  assert.equal(shouldClear(s, stages), -1)
+  assert.equal(shouldClear(s, stages, true), 1)
 
   s.used = 100_000 // 50%: outside the margin
-  assert.equal(shouldClear(s, 0.6, true), false)
-
-  // The cold flag cannot turn off a latched cycle.
-  s.clearing = true
-  s.used = 80_000
-  assert.equal(shouldClear(s, 0.6, false), true)
+  assert.equal(shouldClear(s, stages, true), -1)
 })
 
-test("the history-marker boundary resets clearing and the watermark too", () => {
+test("a window change resets the clear stage but keeps the watermark", () => {
+  const s = createState()
+  s.limit = 200_000
+  s.clearStage = 1
+  s.clearedThrough = "call-7"
+
+  setWindow(s, 1_000_000)
+
+  assert.equal(s.limit, 1_000_000)
+  assert.equal(s.clearStage, 0)
+  assert.equal(s.clearedThrough, "call-7")
+
+  s.clearStage = 1
+  setWindow(s, 1_000_000)
+  assert.equal(s.clearStage, 1) // an unchanged window keeps the stage
+})
+
+test("clear budget scales the batch with the window", () => {
+  assert.deepEqual(clearBudget(1_000_000, { clearAtLeast: 30_000, keepRecentTokens: 10_000 }), {
+    clearAtLeast: 80_000,
+    keepRecentChars: 40_000,
+  })
+  assert.deepEqual(clearBudget(200_000, { clearAtLeast: 30_000, keepRecentTokens: 10_000 }), {
+    clearAtLeast: 30_000,
+    keepRecentChars: 40_000,
+  })
+})
+
+test("clear budget lowers the recent suffix on a small window", () => {
+  assert.deepEqual(clearBudget(64_000, { clearAtLeast: 30_000, keepRecentTokens: 10_000 }), {
+    clearAtLeast: 30_000,
+    keepRecentChars: 12_800,
+  })
+})
+
+test("clear budget keeps an explicit zero as no size gate", () => {
+  assert.deepEqual(clearBudget(1_000_000, { clearAtLeast: 0, keepRecentTokens: 0 }), {
+    clearAtLeast: 0,
+    keepRecentChars: 0,
+  })
+})
+
+test("an old clearing latch migrates to the 60% stage", () => {
+  const old = migrateState({ phase: "idle", cycle: 2, clearing: true, used: 130_000, limit: 200_000 })
+  assert.equal(old.clearStage, 2)
+
+  const fresh = migrateState({ phase: "idle", clearing: false })
+  assert.equal(fresh.clearStage, 0)
+
+  const current = migrateState({ phase: "idle", clearStage: 2 })
+  assert.equal(current.clearStage, 2)
+})
+
+test("an old clear watermark above 30% migrates to stage 1", () => {
+  const s = migrateState({
+    phase: "idle",
+    clearing: false,
+    clearedThrough: "call-1",
+    used: 130_000,
+    limit: 200_000,
+  })
+  assert.equal(s.clearStage, 1)
+})
+
+test("the history-marker boundary resets the clear stage and the watermark too", () => {
   const s = createState()
   s.limit = 200_000
   s.phase = "done"
   s.used = 170_000
-  s.clearing = true
+  s.clearStage = 2
   s.clearedThrough = "call-7"
 
   // A reload can miss the compaction events; the summary marker is then the
@@ -305,8 +377,59 @@ test("the history-marker boundary resets clearing and the watermark too", () => 
   assert.equal(s.cycle, 1)
   assert.equal(s.phase, "idle")
   assert.equal(s.used, 0)
-  assert.equal(s.clearing, false)
+  assert.equal(s.clearStage, 0)
   assert.equal(s.clearedThrough, undefined)
   assert.equal(s.needRefresh, true)
-  assert.equal(shouldClear(s, 0.6), false)
+  assert.equal(shouldClear(s, [0.3, 0.6]), -1)
+})
+
+test("a session clears at 30 and 60, nudges at 70, and re-arms after compaction", () => {
+  const s = createState()
+  s.limit = 200_000
+  const stages = [0.3, 0.6]
+
+  // 20%: quiet.
+  assert.deepEqual(step(s, 40_000), [])
+  assert.equal(shouldClear(s, stages), -1)
+
+  // 31%: first clear stage.
+  assert.deepEqual(step(s, 62_000), [])
+  assert.equal(shouldClear(s, stages), 0)
+  s.clearStage = 1
+
+  // 45%: between stages, quiet.
+  assert.deepEqual(step(s, 90_000), [])
+  assert.equal(shouldClear(s, stages), -1)
+
+  // 61%: second clear stage.
+  assert.deepEqual(step(s, 122_000), [])
+  assert.equal(shouldClear(s, stages), 1)
+  s.clearStage = 2
+
+  // 70%: one nudge; 75%: still quiet until compaction.
+  assert.deepEqual(step(s, 140_000), ["steerSynthetic"])
+  assert.deepEqual(step(s, 150_000), [])
+
+  // Compaction starts a new cycle: used and the clear stage reset.
+  assert.deepEqual(event(s, "compaction.ended"), [])
+  assert.equal(s.cycle, 1)
+  assert.equal(s.used, 0)
+  assert.equal(s.clearStage, 0)
+
+  // The next threshold arms a new nudge.
+  assert.deepEqual(step(s, 140_000), ["steerSynthetic"])
+})
+
+test("a step during compaction does not arm a nudge", () => {
+  const s = createState()
+  s.limit = 200_000
+
+  event(s, "compaction.started")
+  assert.equal(s.compacting, true)
+  assert.deepEqual(step(s, 180_000), [])
+  assert.equal(s.phase, "idle")
+
+  event(s, "compaction.ended")
+  assert.equal(s.compacting, false)
+  assert.deepEqual(step(s, 180_000), ["steerSynthetic"])
 })

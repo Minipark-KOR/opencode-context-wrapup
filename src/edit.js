@@ -46,9 +46,28 @@ export function partsOf(message) {
 
 const INPUT_KEYS = ["command", "filePath", "path", "pattern", "url", "query", "description", "prompt"]
 
+const SECRET_PATTERNS = [
+  /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi,
+  /\b(?:token|api[_-]?key|password|secret|authorization)\s*[:=]\s*["']?[^\s"']+/gi,
+  /\bsk-[A-Za-z0-9_-]{10,}/g,
+  /\bghp_[A-Za-z0-9]{20,}/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}/g,
+  /:\/\/[^/\s:@]+:[^/\s@]+@/g,
+]
+
 const oneLine = (text, max) => {
   const flat = String(text).replace(/\s+/g, " ").trim()
   return flat.length > max ? `${flat.slice(0, max)}…` : flat
+}
+
+// The clear note keeps a hint so the model can re-run the tool. That hint must
+// not copy a credential out of the command or URL: the output is cleared, but
+// the prompt would still carry the secret.
+export function redactHint(text) {
+  let out = String(text)
+  for (const pattern of SECRET_PATTERNS) out = out.replace(pattern, "[redacted]")
+  return out
 }
 
 // Keep a small, restorable hint (the command, path or URL) next to the cleared
@@ -57,7 +76,9 @@ export function describeInput(input) {
   if (!input || typeof input !== "object") return ""
   for (const key of INPUT_KEYS) {
     const value = input[key]
-    if (typeof value === "string" && value.trim()) return `${key}=${oneLine(value, 60)}`
+    if (typeof value === "string" && value.trim()) {
+      return `${key}=${oneLine(redactHint(value), 60)}`
+    }
   }
   return ""
 }

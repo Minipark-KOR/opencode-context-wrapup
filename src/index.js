@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
 
-import { beginCycle, createState, defaultThreshold, isCold, reduce, shouldClear, trackPending, windowOf } from "./logic.js"
+import { beginCycle, clearBudget, createState, defaultThreshold, isCold, migrateState, reduce, setWindow, shouldClear, trackPending, windowOf } from "./logic.js"
 import { clearToolOutputs, compactionMarker, neutralizeStaleNudges, nudgeTag } from "./edit.js"
 import { resolveConfig } from "./config.js"
 import { claimInstance, contextHookHandler, releaseInstance, settleInstance } from "./instance.js"
@@ -9,7 +9,7 @@ import { forgetState, loadState, saveState } from "./store.js"
 import { usedTokens } from "./tokens.js"
 
 const EN = {
-  steer: (tag, percent = 70) =>
+  steer: (tag, percent = 70, hint = "Follow the project's handoff protocol.") =>
     [
       nudgeTag(tag),
       `[context-wrapup] This session is near ${percent}% of its context window.`,
@@ -17,22 +17,22 @@ const EN = {
       "Then, in your final message:",
       "1) briefly report what you just finished,",
       "2) ask the user whether to write the handoff and end the session, or keep working.",
-      "When the user agrees, write the handoff with three short sections: Decisions, Open questions, Next steps.",
+      hint,
       "Do not write the handoff until the user answers.",
     ].join("\n"),
-  queue: (tag, percent = 70) =>
+  queue: (tag, percent = 70, hint = "Follow the project's handoff protocol.") =>
     [
       nudgeTag(tag),
       `[context-wrapup] This session is near ${percent}% of its context window and the turn just ended.`,
       "In your next message, briefly report the result of the work you just finished,",
       "then ask the user whether to write the handoff and end the session, or keep working.",
-      "When the user agrees, write the handoff with three short sections: Decisions, Open questions, Next steps.",
+      hint,
       "Do not write the handoff until the user answers.",
     ].join(" "),
 }
 
 const KO = {
-  steer: (tag, percent = 70) =>
+  steer: (tag, percent = 70, hint = "프로젝트의 핸드오프 규약을 따르세요.") =>
     [
       nudgeTag(tag),
       `[context-wrapup] 이 세션은 컨텍스트 창의 ${percent}%에 가깝습니다.`,
@@ -40,16 +40,16 @@ const KO = {
       "그런 다음 마지막 메시지에서:",
       "1) 방금 끝낸 일을 간단히 보고하고,",
       "2) 핸드오프를 작성하고 세션을 끝낼지, 계속 작업할지 사용자에게 물으세요.",
-      "사용자가 동의하면 Decisions / Open questions / Next steps 세 섹션으로 작성하세요.",
+      hint,
       "사용자가 답하기 전에는 핸드오프를 작성하지 마세요.",
     ].join("\n"),
-  queue: (tag, percent = 70) =>
+  queue: (tag, percent = 70, hint = "프로젝트의 핸드오프 규약을 따르세요.") =>
     [
       nudgeTag(tag),
       `[context-wrapup] 이 세션은 컨텍스트 창의 ${percent}%에 가깝고 방금 턴이 끝났습니다.`,
       "다음 메시지에서 방금 끝낸 일의 결과를 간단히 보고한 뒤,",
       "핸드오프를 작성하고 세션을 끝낼지, 계속 작업할지 사용자에게 물으세요.",
-      "사용자가 동의하면 Decisions / Open questions / Next steps 세 섹션으로 작성하세요.",
+      hint,
       "사용자가 답하기 전에는 핸드오프를 작성하지 마세요.",
     ].join(" "),
 }
@@ -139,7 +139,9 @@ export default {
         // A reload must not reset the cycle (late nudges would stop being
         // neutralised) or forget that this window was already nearly full.
         const saved = loadState(config.dataDir, sessionID)
-        if (saved) Object.assign(s, saved)
+        if (saved) {
+          migrateState(saved, s)
+        }
         states.set(sessionID, s)
       }
       return s
@@ -174,7 +176,8 @@ export default {
         // limit. Using context alone puts the notice after compaction on models
         // whose input budget is smaller (big-pickle: 160k of 200k).
         const limit = windowOf(model?.limit)
-        s.limit = limit && limit > 0 ? limit : undefined
+        // A model switch changes the denominator; reset the clear stage with it.
+        setWindow(s, limit)
         debug(
           `refresh ${sessionID} root=${s.root} model=${model?.id} ` +
             `context=${model?.limit?.context} input=${model?.limit?.input} window=${s.limit}`,
@@ -206,11 +209,11 @@ export default {
           // rather than at the next event.
           return persist(sessionID, s)
         case "steerSynthetic":
-          stats({ kind: "nudge", sessionID, delivery: "steer", cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null })
-          return synthetic(sessionID, "steer", texts.steer(s.cycle, percentOf(s)))
+          stats({ kind: "nudge", sessionID, delivery: "steer", cycle: s.cycle, clearStage: s.clearStage, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, pendingChars: s.lastPendingChars ?? 0, savedChars: s.lastSavedChars ?? 0 })
+          return synthetic(sessionID, "steer", texts.steer(s.cycle, percentOf(s), config.handoffHint))
         case "queueSynthetic":
-          stats({ kind: "nudge", sessionID, delivery: "queue", cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null })
-          return synthetic(sessionID, "queue", texts.queue(s.cycle, percentOf(s)))
+          stats({ kind: "nudge", sessionID, delivery: "queue", cycle: s.cycle, clearStage: s.clearStage, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, pendingChars: s.lastPendingChars ?? 0, savedChars: s.lastSavedChars ?? 0 })
+          return synthetic(sessionID, "queue", texts.queue(s.cycle, percentOf(s), config.handoffHint))
         default:
           return undefined
       }
@@ -227,7 +230,7 @@ export default {
       // Create-or-restore: after a reload this is the first chance to see the
       // session, and a persisted cycle must not be lost.
       const s = state(sessionID)
-      debug(`context ${sessionID} messages=${draft.length} root=${s.root} clearing=${s.clearing} used=${s.used}`)
+      debug(`context ${sessionID} messages=${draft.length} root=${s.root} stage=${s.clearStage} used=${s.used}`)
 
       // Compaction evidence that outlives the events: the summary is stored as
       // a user message, so a marker we have not seen means a new cycle. This
@@ -239,6 +242,7 @@ export default {
         // Same reset as the event path, including the clearing latch: after a
         // reload that missed the events this marker is the only boundary.
         beginCycle(s)
+        s.compacting = false
         persist(sessionID, s)
         stats({ kind: "compaction", source: "history", sessionID, cycle: s.cycle })
         debug(`compaction observed ${sessionID} cycle=${s.cycle}`)
@@ -259,47 +263,59 @@ export default {
       let pendingChars = 0
       let pendingAgeMinutes = 0
       let burstRequests = 0
-      if (config.toolClearing && s.root && shouldClear(s, config.clearAt, cold)) {
-        // Latch for the rest of the cycle: the cleared request reports a size
-        // below clearAt, and re-deciding on that would flip clearing off again.
-        if (!s.clearing) {
-          s.clearing = true
-          persist(sessionID, s)
-        }
-        const wasPendingSince = s.pendingSince
-        const wasPendingRequests = s.pendingRequests
-        const result = clearToolOutputs(draft, {
-          keepRecent: config.keepRecent,
-          keepRecentChars: config.keepRecentTokens * 4,
-          minChars: config.minChars,
-          clearAtLeast: config.clearAtLeast,
-          through: s.clearedThrough,
-        })
-        cleared = result.cleared
-        savedChars = result.savedChars
-        pendingChars = result.pendingChars
-        // Record only: the batch still moves on `clearAtLeast` alone.
-        const tracked = trackPending(s, { pendingChars, moved: cleared > 0 })
-        pendingAgeMinutes = tracked.pendingAgeMinutes
-        burstRequests = tracked.burstRequests
-        if (
-          result.through !== s.clearedThrough ||
-          s.pendingSince !== wasPendingSince ||
-          s.pendingRequests !== wasPendingRequests
-        ) {
-          s.clearedThrough = result.through
-          persist(sessionID, s)
+      let stage = -1
+      if (config.toolClearing && s.root && !s.compacting) {
+        // Stages are one-way within a cycle: 30% clears once, 60% clears once.
+        // A batch smaller than `clearAtLeast` keeps its stage and retries on the
+        // next request; a moved batch advances the stage so the same threshold
+        // does not clear again at the lower post-clear ratio.
+        stage = shouldClear(s, config.clearStages, cold)
+        if (stage >= 0) {
+          const wasPendingSince = s.pendingSince
+          const wasPendingRequests = s.pendingRequests
+          const budget = clearBudget(s.limit, {
+            clearAtLeast: config.clearAtLeast,
+            keepRecentTokens: config.keepRecentTokens,
+          })
+          const result = clearToolOutputs(draft, {
+            keepRecent: config.keepRecent,
+            keepRecentChars: budget.keepRecentChars,
+            minChars: config.minChars,
+            clearAtLeast: budget.clearAtLeast,
+            through: s.clearedThrough,
+          })
+          cleared = result.cleared
+          savedChars = result.savedChars
+          pendingChars = result.pendingChars
+          // Record only: the batch still moves on `clearAtLeast` alone.
+          const tracked = trackPending(s, { pendingChars, moved: cleared > 0 })
+          pendingAgeMinutes = tracked.pendingAgeMinutes
+          burstRequests = tracked.burstRequests
+          s.lastPendingChars = pendingChars
+          s.lastSavedChars = savedChars
+          if (cleared > 0) {
+            s.clearStage = Math.max(s.clearStage ?? 0, stage + 1)
+          }
+          if (
+            result.through !== s.clearedThrough ||
+            s.pendingSince !== wasPendingSince ||
+            s.pendingRequests !== wasPendingRequests ||
+            cleared > 0
+          ) {
+            s.clearedThrough = result.through
+            persist(sessionID, s)
+          }
         }
       }
 
-      if (stale.neutralized || cleared || pendingChars) {
+      if (stale.neutralized || cleared || pendingChars || stage >= 0) {
         const age = Number(pendingAgeMinutes.toFixed(1))
-        stats({ kind: "dispatch", sessionID, cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, cold, idleMinutes: idleMinutes === null ? null : Number(idleMinutes.toFixed(1)), neutralized: stale.neutralized, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests })
+        stats({ kind: "dispatch", sessionID, cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, cold, idleMinutes: idleMinutes === null ? null : Number(idleMinutes.toFixed(1)), neutralized: stale.neutralized, stage: stage >= 0 ? stage : null, clearStage: s.clearStage, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests })
         // Pair this request with the step it produces, so the next
         // `dispatchResult` line shows what the move actually cost in input
         // tokens. Analysis only; it never feeds back into the decision.
-        awaiting.set(sessionID, { cycle: s.cycle, used: s.used, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests, at: Date.now() })
-        debug(`dispatch ${sessionID} cycle=${s.cycle} cold=${cold} idle=${idleMinutes === null ? "-" : idleMinutes.toFixed(1)}m stale=${stale.neutralized} cleared=${cleared} saved=${savedChars} pending=${pendingChars} pendingAge=${age}m burst=${burstRequests}`)
+        awaiting.set(sessionID, { cycle: s.cycle, used: s.used, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests, stage: stage >= 0 ? stage : null, clearStage: s.clearStage, at: Date.now() })
+        debug(`dispatch ${sessionID} cycle=${s.cycle} cold=${cold} idle=${idleMinutes === null ? "-" : idleMinutes.toFixed(1)}m stale=${stale.neutralized} stage=${stage} clearStage=${s.clearStage} cleared=${cleared} saved=${savedChars} pending=${pendingChars} pendingAge=${age}m burst=${burstRequests}`)
       }
     }
 
@@ -382,6 +398,8 @@ export default {
                     pendingChars: sent.pendingChars,
                     pendingAgeMinutes: sent.pendingAgeMinutes,
                     burstRequests: sent.burstRequests,
+                    stage: sent.stage,
+                    clearStage: sent.clearStage,
                     input: Number(t.input || 0),
                     cacheRead: Number(t.cache?.read || 0),
                     cacheWrite: Number(t.cache?.write || 0),

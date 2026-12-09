@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
@@ -17,7 +17,7 @@ const withDir = (run) => {
 
 test("a saved state round-trips", () => {
   withDir((dir) => {
-    const state = { phase: "done", step: 4, cycle: 2, used: 161000, limit: 200000, compactionID: "msg_1", clearing: true, clearedThrough: "call-7", pendingSince: 1796636408312, pendingRequests: 3 }
+    const state = { phase: "done", step: 4, cycle: 2, used: 161000, limit: 200000, compactionID: "msg_1", clearing: true, clearStage: 1, compacting: false, armedAt: 0.7, lastPendingChars: 12, lastSavedChars: 34, clearedThrough: "call-7", pendingSince: 1796636408312, pendingRequests: 3 }
     saveState(dir, "ses_test", state)
 
     const loaded = loadState(dir, "ses_test")
@@ -40,6 +40,26 @@ test("a corrupt file is ignored instead of throwing", () => {
     writeFileSync(statePath(dir, "ses_test"), "{ not json")
 
     assert.equal(loadState(dir, "ses_test"), undefined)
+  })
+})
+
+test("an old file without clearStage stays undefined for migration", () => {
+  withDir((dir) => {
+    mkdirSync(join(dir, "sessions"), { recursive: true })
+    writeFileSync(
+      statePath(dir, "ses_test"),
+      JSON.stringify({
+        phase: "idle",
+        cycle: 1,
+        clearing: false,
+        clearedThrough: "call-1",
+        used: 130000,
+        limit: 200000,
+      }),
+    )
+
+    const loaded = loadState(dir, "ses_test")
+    assert.equal(loaded.clearStage, undefined)
   })
 })
 
@@ -67,6 +87,11 @@ test("values are validated and clamped on load", () => {
       limit: undefined,
       compactionID: undefined,
       clearing: false,
+      clearStage: 0,
+      compacting: false,
+      armedAt: undefined,
+      lastPendingChars: 0,
+      lastSavedChars: 0,
       clearedThrough: undefined,
       pendingSince: 0,
       pendingRequests: 0,

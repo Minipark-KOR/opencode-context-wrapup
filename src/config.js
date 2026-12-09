@@ -4,6 +4,11 @@ import { join } from "node:path"
 export const DEFAULTS = Object.freeze({
   threshold: 0.7,
   minRemaining: 12_000,
+  // Two clear passes per cycle: 30% and 60% of the window. The first keeps the
+  // session small early; the second runs before the 70% handoff notice.
+  clearStages: [0.3, 0.6],
+  // Legacy single-stage override (CONTEXT_WRAPUP_CLEAR_AT). Kept so an old
+  // config or experiment does not silently become two passes.
   clearAt: 0.6,
   // Minutes of idle before a request counts as cold. The flag only widens the
   // clearing window by COLD_MARGIN, so it trades one suffix re-read either way:
@@ -29,6 +34,10 @@ export const DEFAULTS = Object.freeze({
   toolClearing: true,
   nudges: true,
   language: "en",
+  // Generic by default: the plugin cannot know a project's handoff contract.
+  // DevForge overrides this with the AGENTS.md §10 5-section/DB instructions.
+  handoffHint:
+    "Follow the project's handoff protocol. If it defines a handoff document, use it; do not invent a different section list.",
   debug: false,
   stats: true,
 })
@@ -36,6 +45,7 @@ export const DEFAULTS = Object.freeze({
 const ENV_KEYS = {
   threshold: "CONTEXT_WRAPUP_THRESHOLD",
   minRemaining: "CONTEXT_WRAPUP_MIN_REMAINING",
+  clearStages: "CONTEXT_WRAPUP_CLEAR_STAGES",
   clearAt: "CONTEXT_WRAPUP_CLEAR_AT",
   coldIdleMinutes: "CONTEXT_WRAPUP_COLD_IDLE_MINUTES",
   keepRecent: "CONTEXT_WRAPUP_KEEP_RECENT",
@@ -45,6 +55,7 @@ const ENV_KEYS = {
   toolClearing: "CONTEXT_WRAPUP_TOOL_CLEARING",
   nudges: "CONTEXT_WRAPUP_NUDGES",
   language: "CONTEXT_WRAPUP_LANGUAGE",
+  handoffHint: "CONTEXT_WRAPUP_HANDOFF_HINT",
   debug: "CONTEXT_WRAPUP_DEBUG",
   stats: "CONTEXT_WRAPUP_STATS",
 }
@@ -62,6 +73,21 @@ const bool = (value, fallback) => {
 }
 
 const clamp = (value, low, high) => Math.min(high, Math.max(low, value))
+
+// `clearStages` accepts a JSON array (opencode.jsonc) or a comma-separated
+// string (environment). Invalid entries are dropped, the rest are clamped to
+// the handoff point, sorted, and de-duplicated so the state machine sees a
+// monotonic list.
+const parseStages = (value, high) => {
+  const raw = Array.isArray(value) ? value : String(value).split(",")
+  const stages = raw
+    .map((item) => number(item, Number.NaN))
+    .filter((item) => Number.isFinite(item))
+    .map((item) => clamp(item, 0, high))
+    .sort((a, b) => a - b)
+  const unique = [...new Set(stages)]
+  return unique.length > 0 ? unique : DEFAULTS.clearStages.map((item) => clamp(item, 0, high))
+}
 
 export function defaultDataDir(env = process.env) {
   const base = env.XDG_DATA_HOME || join(homedir(), ".local", "share")
@@ -82,13 +108,25 @@ export function resolveConfig(raw = {}, env = process.env) {
   // small window keeps a usable runway (see defaultThreshold).
   const explicit = source("threshold")
   const threshold = explicit === undefined || explicit === "" ? undefined : clamp(number(explicit, DEFAULTS.threshold), 0.05, 0.99)
-  // Clearing after the nudge would defeat its purpose, so keep it at or below.
-  const clearAt = clamp(number(source("clearAt"), DEFAULTS.clearAt), 0, threshold ?? DEFAULTS.threshold)
+  // Clearing after the nudge would defeat its purpose, so keep every stage at
+  // or below the handoff point.
+  const high = threshold ?? DEFAULTS.threshold
+  const has = (key) =>
+    raw[key] !== undefined ||
+    (ENV_KEYS[key] !== undefined && env[ENV_KEYS[key]] !== undefined && env[ENV_KEYS[key]] !== "")
+  const clearStages = has("clearStages")
+    ? parseStages(source("clearStages"), high)
+    : has("clearAt")
+      ? [clamp(number(source("clearAt"), DEFAULTS.clearAt), 0, high)]
+      : DEFAULTS.clearStages.map((item) => clamp(item, 0, high))
+  const hintValue = source("handoffHint")
+  const handoffHint =
+    typeof hintValue === "string" && hintValue.trim() ? hintValue.trim() : DEFAULTS.handoffHint
 
   return {
     threshold,
     minRemaining: Math.max(0, number(source("minRemaining"), DEFAULTS.minRemaining)),
-    clearAt,
+    clearStages,
     coldIdleMinutes: clamp(number(source("coldIdleMinutes"), DEFAULTS.coldIdleMinutes), 1, 24 * 60),
     keepRecent: Math.max(0, Math.floor(number(source("keepRecent"), DEFAULTS.keepRecent))),
     keepRecentTokens: Math.max(0, Math.floor(number(source("keepRecentTokens"), DEFAULTS.keepRecentTokens))),
@@ -97,6 +135,7 @@ export function resolveConfig(raw = {}, env = process.env) {
     toolClearing: bool(source("toolClearing"), DEFAULTS.toolClearing),
     nudges: bool(source("nudges"), DEFAULTS.nudges),
     language: source("language") === "ko" ? "ko" : "en",
+    handoffHint,
     debug: bool(source("debug"), DEFAULTS.debug),
     stats: bool(source("stats"), DEFAULTS.stats),
     dataDir: raw.dataDir || env.CONTEXT_WRAPUP_DATA_DIR || defaultDataDir(env),

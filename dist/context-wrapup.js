@@ -23,12 +23,17 @@ var COLD_MARGIN = 0.05;
 function isCold(idleMinutes, thresholdMinutes) {
   return idleMinutes !== null && idleMinutes !== void 0 && idleMinutes > thresholdMinutes;
 }
-function shouldClear(state, clearAt, cold = false) {
-  if (!state.limit || state.limit <= 0) return false;
-  if (state.clearing) return true;
+function shouldClear(state, clearStages, cold = false) {
+  if (!state.limit || state.limit <= 0) return -1;
+  if (state.phase === "done") return -1;
+  const stages = Array.isArray(clearStages) ? clearStages : [clearStages];
   const ratio = state.used / state.limit;
-  if (ratio >= clearAt) return true;
-  return cold && ratio >= clearAt - COLD_MARGIN;
+  const done = state.clearStage ?? 0;
+  for (let i = done; i < stages.length; i += 1) {
+    const at = stages[i] - (cold ? COLD_MARGIN : 0);
+    if (ratio >= at) return i;
+  }
+  return -1;
 }
 function shouldArm(used, limit, threshold = THRESHOLD, minRemaining = MIN_REMAINING) {
   if (!limit || limit <= 0) return false;
@@ -46,11 +51,17 @@ function createState(config = {}) {
     // so a notice that survives into a newer cycle can be neutralised.
     cycle: 0,
     needRefresh: true,
-    // Once cleaning has started it stays on for the cycle. Deciding on the
-    // *cleared* size would turn it off again immediately (clear at 60% reports
-    // 57%), and the next uncleared request would jump back over the line,
-    // producing a visible 72% <-> 57% oscillation.
-    clearing: false,
+    // Stages completed in this cycle. Clearing starts at 30% and 60% of the
+    // window, once per stage. A boolean latch made the second stage impossible;
+    // keeping the count also makes a window switch resettable (setWindow).
+    clearStage: 0,
+    // True between compaction.started and compaction.ended. A step that ends
+    // while compaction is in flight must not arm a handoff notice.
+    compacting: false,
+    // Last dispatch's pending/saved, so the nudge line can show what the clear
+    // stages were doing when the notice fired.
+    lastPendingChars: 0,
+    lastSavedChars: 0,
     // Undefined means "derive from the window", so a model switch or a window
     // change does not keep a stale fraction.
     threshold: config.threshold,
@@ -65,6 +76,19 @@ function createState(config = {}) {
     // moves. Recorded for the same reason as pendingSince.
     pendingRequests: 0
   };
+}
+function migrateState(saved, state = createState()) {
+  Object.assign(state, saved);
+  if (typeof saved.clearStage === "number") return state;
+  const ratio = saved.limit > 0 ? saved.used / saved.limit : 0;
+  if (saved.clearing) {
+    state.clearStage = ratio >= 0.6 ? 2 : 1;
+  } else if (saved.clearedThrough && ratio >= 0.3) {
+    state.clearStage = 1;
+  } else {
+    state.clearStage = 0;
+  }
+  return state;
 }
 function trackPending(state, { pendingChars = 0, moved = false, now = Date.now() } = {}) {
   if (moved) {
@@ -87,11 +111,26 @@ function beginCycle(state) {
   state.phase = "idle";
   state.cycle += 1;
   state.used = 0;
-  state.clearing = false;
+  state.clearStage = 0;
   state.clearedThrough = void 0;
   state.pendingSince = 0;
   state.pendingRequests = 0;
   state.needRefresh = true;
+}
+function setWindow(state, limit) {
+  const next = limit && limit > 0 ? limit : void 0;
+  if (state.limit !== next) state.clearStage = 0;
+  state.limit = next;
+  return state;
+}
+function clearBudget(window, { clearAtLeast = 0, keepRecentTokens = 0 } = {}) {
+  const safe = Number.isFinite(window) && window > 0 ? window : 0;
+  const scaled = Math.round(safe * 0.02) * 4;
+  const suffixTokens = keepRecentTokens > 0 ? Math.min(keepRecentTokens, Math.round(safe * 0.05)) : 0;
+  return {
+    clearAtLeast: clearAtLeast > 0 ? Math.max(clearAtLeast, scaled) : 0,
+    keepRecentChars: suffixTokens * 4
+  };
 }
 function reduce(state, event, actions = []) {
   switch (event.type) {
@@ -104,6 +143,7 @@ function reduce(state, event, actions = []) {
     case "step.ended": {
       state.step += 1;
       state.used = event.used ?? 0;
+      if (state.compacting) return actions;
       if (!state.root || !state.nudges) return actions;
       if (state.phase !== "idle") return actions;
       if (!state.limit) {
@@ -126,7 +166,11 @@ function reduce(state, event, actions = []) {
       actions.push("refresh");
       return actions;
     case "compaction.started":
+      state.compacting = true;
+      beginCycle(state);
+      return actions;
     case "compaction.ended":
+      state.compacting = false;
       beginCycle(state);
       return actions;
     // step.failed / execution.failed / execution.interrupted and anything else
@@ -155,15 +199,31 @@ function partsOf(message) {
   return [];
 }
 var INPUT_KEYS = ["command", "filePath", "path", "pattern", "url", "query", "description", "prompt"];
+var SECRET_PATTERNS = [
+  /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi,
+  /\b(?:token|api[_-]?key|password|secret|authorization)\s*[:=]\s*["']?[^\s"']+/gi,
+  /\bsk-[A-Za-z0-9_-]{10,}/g,
+  /\bghp_[A-Za-z0-9]{20,}/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}/g,
+  /:\/\/[^/\s:@]+:[^/\s@]+@/g
+];
 var oneLine = (text, max) => {
   const flat = String(text).replace(/\s+/g, " ").trim();
   return flat.length > max ? `${flat.slice(0, max)}\u2026` : flat;
 };
+function redactHint(text) {
+  let out = String(text);
+  for (const pattern of SECRET_PATTERNS) out = out.replace(pattern, "[redacted]");
+  return out;
+}
 function describeInput(input) {
   if (!input || typeof input !== "object") return "";
   for (const key of INPUT_KEYS) {
     const value = input[key];
-    if (typeof value === "string" && value.trim()) return `${key}=${oneLine(value, 60)}`;
+    if (typeof value === "string" && value.trim()) {
+      return `${key}=${oneLine(redactHint(value), 60)}`;
+    }
   }
   return "";
 }
@@ -298,6 +358,11 @@ import { join } from "node:path";
 var DEFAULTS = Object.freeze({
   threshold: 0.7,
   minRemaining: 12e3,
+  // Two clear passes per cycle: 30% and 60% of the window. The first keeps the
+  // session small early; the second runs before the 70% handoff notice.
+  clearStages: [0.3, 0.6],
+  // Legacy single-stage override (CONTEXT_WRAPUP_CLEAR_AT). Kept so an old
+  // config or experiment does not silently become two passes.
   clearAt: 0.6,
   // Minutes of idle before a request counts as cold. The flag only widens the
   // clearing window by COLD_MARGIN, so it trades one suffix re-read either way:
@@ -323,12 +388,16 @@ var DEFAULTS = Object.freeze({
   toolClearing: true,
   nudges: true,
   language: "en",
+  // Generic by default: the plugin cannot know a project's handoff contract.
+  // DevForge overrides this with the AGENTS.md §10 5-section/DB instructions.
+  handoffHint: "Follow the project's handoff protocol. If it defines a handoff document, use it; do not invent a different section list.",
   debug: false,
   stats: true
 });
 var ENV_KEYS = {
   threshold: "CONTEXT_WRAPUP_THRESHOLD",
   minRemaining: "CONTEXT_WRAPUP_MIN_REMAINING",
+  clearStages: "CONTEXT_WRAPUP_CLEAR_STAGES",
   clearAt: "CONTEXT_WRAPUP_CLEAR_AT",
   coldIdleMinutes: "CONTEXT_WRAPUP_COLD_IDLE_MINUTES",
   keepRecent: "CONTEXT_WRAPUP_KEEP_RECENT",
@@ -338,6 +407,7 @@ var ENV_KEYS = {
   toolClearing: "CONTEXT_WRAPUP_TOOL_CLEARING",
   nudges: "CONTEXT_WRAPUP_NUDGES",
   language: "CONTEXT_WRAPUP_LANGUAGE",
+  handoffHint: "CONTEXT_WRAPUP_HANDOFF_HINT",
   debug: "CONTEXT_WRAPUP_DEBUG",
   stats: "CONTEXT_WRAPUP_STATS"
 };
@@ -352,6 +422,12 @@ var bool = (value, fallback) => {
   return value === "1" || value === "true" || value === "yes";
 };
 var clamp = (value, low, high) => Math.min(high, Math.max(low, value));
+var parseStages = (value, high) => {
+  const raw = Array.isArray(value) ? value : String(value).split(",");
+  const stages = raw.map((item) => number(item, Number.NaN)).filter((item) => Number.isFinite(item)).map((item) => clamp(item, 0, high)).sort((a, b) => a - b);
+  const unique = [...new Set(stages)];
+  return unique.length > 0 ? unique : DEFAULTS.clearStages.map((item) => clamp(item, 0, high));
+};
 function defaultDataDir(env = process.env) {
   const base = env.XDG_DATA_HOME || join(homedir(), ".local", "share");
   return join(base, "opencode", "context-wrapup");
@@ -364,11 +440,15 @@ function resolveConfig(raw = {}, env = process.env) {
   };
   const explicit = source("threshold");
   const threshold = explicit === void 0 || explicit === "" ? void 0 : clamp(number(explicit, DEFAULTS.threshold), 0.05, 0.99);
-  const clearAt = clamp(number(source("clearAt"), DEFAULTS.clearAt), 0, threshold ?? DEFAULTS.threshold);
+  const high = threshold ?? DEFAULTS.threshold;
+  const has = (key) => raw[key] !== void 0 || ENV_KEYS[key] !== void 0 && env[ENV_KEYS[key]] !== void 0 && env[ENV_KEYS[key]] !== "";
+  const clearStages = has("clearStages") ? parseStages(source("clearStages"), high) : has("clearAt") ? [clamp(number(source("clearAt"), DEFAULTS.clearAt), 0, high)] : DEFAULTS.clearStages.map((item) => clamp(item, 0, high));
+  const hintValue = source("handoffHint");
+  const handoffHint = typeof hintValue === "string" && hintValue.trim() ? hintValue.trim() : DEFAULTS.handoffHint;
   return {
     threshold,
     minRemaining: Math.max(0, number(source("minRemaining"), DEFAULTS.minRemaining)),
-    clearAt,
+    clearStages,
     coldIdleMinutes: clamp(number(source("coldIdleMinutes"), DEFAULTS.coldIdleMinutes), 1, 24 * 60),
     keepRecent: Math.max(0, Math.floor(number(source("keepRecent"), DEFAULTS.keepRecent))),
     keepRecentTokens: Math.max(0, Math.floor(number(source("keepRecentTokens"), DEFAULTS.keepRecentTokens))),
@@ -377,6 +457,7 @@ function resolveConfig(raw = {}, env = process.env) {
     toolClearing: bool(source("toolClearing"), DEFAULTS.toolClearing),
     nudges: bool(source("nudges"), DEFAULTS.nudges),
     language: source("language") === "ko" ? "ko" : "en",
+    handoffHint,
     debug: bool(source("debug"), DEFAULTS.debug),
     stats: bool(source("stats"), DEFAULTS.stats),
     dataDir: raw.dataDir || env.CONTEXT_WRAPUP_DATA_DIR || defaultDataDir(env)
@@ -463,6 +544,13 @@ function loadState(dir, sessionID) {
       step: Math.max(0, Math.floor(number2(parsed.step, 0))),
       cycle: Math.max(0, Math.floor(number2(parsed.cycle, 0))),
       clearing: parsed.clearing === true,
+      // Leave an absent field undefined: the migration in logic.js infers the
+      // stage from the old latch/watermark. Defaulting to 0 here would skip it.
+      clearStage: Number.isFinite(parsed.clearStage) ? Math.max(0, Math.floor(parsed.clearStage)) : void 0,
+      compacting: parsed.compacting === true,
+      armedAt: Number.isFinite(parsed.armedAt) ? parsed.armedAt : void 0,
+      lastPendingChars: Math.max(0, number2(parsed.lastPendingChars, 0)),
+      lastSavedChars: Math.max(0, number2(parsed.lastSavedChars, 0)),
       clearedThrough: typeof parsed.clearedThrough === "string" ? parsed.clearedThrough : void 0,
       used: Math.max(0, number2(parsed.used, 0)),
       limit: limit > 0 ? limit : void 0,
@@ -487,6 +575,11 @@ function saveState(dir, sessionID, state) {
         step: state.step,
         cycle: state.cycle,
         clearing: state.clearing === true,
+        clearStage: state.clearStage ?? 0,
+        compacting: state.compacting === true,
+        armedAt: state.armedAt,
+        lastPendingChars: state.lastPendingChars ?? 0,
+        lastSavedChars: state.lastSavedChars ?? 0,
         clearedThrough: state.clearedThrough,
         used: state.used,
         limit: state.limit,
@@ -519,42 +612,42 @@ function usedTokens(tokens) {
 
 // src/index.js
 var EN = {
-  steer: (tag, percent = 70) => [
+  steer: (tag, percent = 70, hint = "Follow the project's handoff protocol.") => [
     nudgeTag(tag),
     `[context-wrapup] This session is near ${percent}% of its context window.`,
     "Do not start new work. Finish the task you are on now.",
     "Then, in your final message:",
     "1) briefly report what you just finished,",
     "2) ask the user whether to write the handoff and end the session, or keep working.",
-    "When the user agrees, write the handoff with three short sections: Decisions, Open questions, Next steps.",
+    hint,
     "Do not write the handoff until the user answers."
   ].join("\n"),
-  queue: (tag, percent = 70) => [
+  queue: (tag, percent = 70, hint = "Follow the project's handoff protocol.") => [
     nudgeTag(tag),
     `[context-wrapup] This session is near ${percent}% of its context window and the turn just ended.`,
     "In your next message, briefly report the result of the work you just finished,",
     "then ask the user whether to write the handoff and end the session, or keep working.",
-    "When the user agrees, write the handoff with three short sections: Decisions, Open questions, Next steps.",
+    hint,
     "Do not write the handoff until the user answers."
   ].join(" ")
 };
 var KO = {
-  steer: (tag, percent = 70) => [
+  steer: (tag, percent = 70, hint = "\uD504\uB85C\uC81D\uD2B8\uC758 \uD578\uB4DC\uC624\uD504 \uADDC\uC57D\uC744 \uB530\uB974\uC138\uC694.") => [
     nudgeTag(tag),
     `[context-wrapup] \uC774 \uC138\uC158\uC740 \uCEE8\uD14D\uC2A4\uD2B8 \uCC3D\uC758 ${percent}%\uC5D0 \uAC00\uAE5D\uC2B5\uB2C8\uB2E4.`,
     "\uC0C8 \uC791\uC5C5\uC744 \uC2DC\uC791\uD558\uC9C0 \uB9D0\uACE0, \uC9C0\uAE08 \uD558\uB358 \uC791\uC5C5\uC744 \uB05D\uB0B4\uC138\uC694.",
     "\uADF8\uB7F0 \uB2E4\uC74C \uB9C8\uC9C0\uB9C9 \uBA54\uC2DC\uC9C0\uC5D0\uC11C:",
     "1) \uBC29\uAE08 \uB05D\uB0B8 \uC77C\uC744 \uAC04\uB2E8\uD788 \uBCF4\uACE0\uD558\uACE0,",
     "2) \uD578\uB4DC\uC624\uD504\uB97C \uC791\uC131\uD558\uACE0 \uC138\uC158\uC744 \uB05D\uB0BC\uC9C0, \uACC4\uC18D \uC791\uC5C5\uD560\uC9C0 \uC0AC\uC6A9\uC790\uC5D0\uAC8C \uBB3C\uC73C\uC138\uC694.",
-    "\uC0AC\uC6A9\uC790\uAC00 \uB3D9\uC758\uD558\uBA74 Decisions / Open questions / Next steps \uC138 \uC139\uC158\uC73C\uB85C \uC791\uC131\uD558\uC138\uC694.",
+    hint,
     "\uC0AC\uC6A9\uC790\uAC00 \uB2F5\uD558\uAE30 \uC804\uC5D0\uB294 \uD578\uB4DC\uC624\uD504\uB97C \uC791\uC131\uD558\uC9C0 \uB9C8\uC138\uC694."
   ].join("\n"),
-  queue: (tag, percent = 70) => [
+  queue: (tag, percent = 70, hint = "\uD504\uB85C\uC81D\uD2B8\uC758 \uD578\uB4DC\uC624\uD504 \uADDC\uC57D\uC744 \uB530\uB974\uC138\uC694.") => [
     nudgeTag(tag),
     `[context-wrapup] \uC774 \uC138\uC158\uC740 \uCEE8\uD14D\uC2A4\uD2B8 \uCC3D\uC758 ${percent}%\uC5D0 \uAC00\uAE5D\uACE0 \uBC29\uAE08 \uD134\uC774 \uB05D\uB0AC\uC2B5\uB2C8\uB2E4.`,
     "\uB2E4\uC74C \uBA54\uC2DC\uC9C0\uC5D0\uC11C \uBC29\uAE08 \uB05D\uB0B8 \uC77C\uC758 \uACB0\uACFC\uB97C \uAC04\uB2E8\uD788 \uBCF4\uACE0\uD55C \uB4A4,",
     "\uD578\uB4DC\uC624\uD504\uB97C \uC791\uC131\uD558\uACE0 \uC138\uC158\uC744 \uB05D\uB0BC\uC9C0, \uACC4\uC18D \uC791\uC5C5\uD560\uC9C0 \uC0AC\uC6A9\uC790\uC5D0\uAC8C \uBB3C\uC73C\uC138\uC694.",
-    "\uC0AC\uC6A9\uC790\uAC00 \uB3D9\uC758\uD558\uBA74 Decisions / Open questions / Next steps \uC138 \uC139\uC158\uC73C\uB85C \uC791\uC131\uD558\uC138\uC694.",
+    hint,
     "\uC0AC\uC6A9\uC790\uAC00 \uB2F5\uD558\uAE30 \uC804\uC5D0\uB294 \uD578\uB4DC\uC624\uD504\uB97C \uC791\uC131\uD558\uC9C0 \uB9C8\uC138\uC694."
   ].join(" ")
 };
@@ -615,7 +708,9 @@ var index_default = {
           nudges: config.nudges
         });
         const saved = loadState(config.dataDir, sessionID);
-        if (saved) Object.assign(s, saved);
+        if (saved) {
+          migrateState(saved, s);
+        }
         states.set(sessionID, s);
       }
       return s;
@@ -641,7 +736,7 @@ var index_default = {
           model = fallback?.data ?? fallback;
         }
         const limit = windowOf(model?.limit);
-        s.limit = limit && limit > 0 ? limit : void 0;
+        setWindow(s, limit);
         debug(
           `refresh ${sessionID} root=${s.root} model=${model?.id} context=${model?.limit?.context} input=${model?.limit?.input} window=${s.limit}`
         );
@@ -668,11 +763,11 @@ var index_default = {
           await refresh(sessionID, s);
           return persist(sessionID, s);
         case "steerSynthetic":
-          stats({ kind: "nudge", sessionID, delivery: "steer", cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null });
-          return synthetic(sessionID, "steer", texts.steer(s.cycle, percentOf(s)));
+          stats({ kind: "nudge", sessionID, delivery: "steer", cycle: s.cycle, clearStage: s.clearStage, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, pendingChars: s.lastPendingChars ?? 0, savedChars: s.lastSavedChars ?? 0 });
+          return synthetic(sessionID, "steer", texts.steer(s.cycle, percentOf(s), config.handoffHint));
         case "queueSynthetic":
-          stats({ kind: "nudge", sessionID, delivery: "queue", cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null });
-          return synthetic(sessionID, "queue", texts.queue(s.cycle, percentOf(s)));
+          stats({ kind: "nudge", sessionID, delivery: "queue", cycle: s.cycle, clearStage: s.clearStage, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, pendingChars: s.lastPendingChars ?? 0, savedChars: s.lastSavedChars ?? 0 });
+          return synthetic(sessionID, "queue", texts.queue(s.cycle, percentOf(s), config.handoffHint));
         default:
           return void 0;
       }
@@ -683,11 +778,12 @@ var index_default = {
       const sessionID = event?.sessionID;
       if (!sessionID) return;
       const s = state(sessionID);
-      debug(`context ${sessionID} messages=${draft.length} root=${s.root} clearing=${s.clearing} used=${s.used}`);
+      debug(`context ${sessionID} messages=${draft.length} root=${s.root} stage=${s.clearStage} used=${s.used}`);
       const marker = compactionMarker(draft);
       if (marker && marker !== s.compactionID) {
         s.compactionID = marker;
         beginCycle(s);
+        s.compacting = false;
         persist(sessionID, s);
         stats({ kind: "compaction", source: "history", sessionID, cycle: s.cycle });
         debug(`compaction observed ${sessionID} cycle=${s.cycle}`);
@@ -700,36 +796,45 @@ var index_default = {
       let pendingChars = 0;
       let pendingAgeMinutes = 0;
       let burstRequests = 0;
-      if (config.toolClearing && s.root && shouldClear(s, config.clearAt, cold)) {
-        if (!s.clearing) {
-          s.clearing = true;
-          persist(sessionID, s);
-        }
-        const wasPendingSince = s.pendingSince;
-        const wasPendingRequests = s.pendingRequests;
-        const result = clearToolOutputs(draft, {
-          keepRecent: config.keepRecent,
-          keepRecentChars: config.keepRecentTokens * 4,
-          minChars: config.minChars,
-          clearAtLeast: config.clearAtLeast,
-          through: s.clearedThrough
-        });
-        cleared = result.cleared;
-        savedChars = result.savedChars;
-        pendingChars = result.pendingChars;
-        const tracked = trackPending(s, { pendingChars, moved: cleared > 0 });
-        pendingAgeMinutes = tracked.pendingAgeMinutes;
-        burstRequests = tracked.burstRequests;
-        if (result.through !== s.clearedThrough || s.pendingSince !== wasPendingSince || s.pendingRequests !== wasPendingRequests) {
-          s.clearedThrough = result.through;
-          persist(sessionID, s);
+      let stage = -1;
+      if (config.toolClearing && s.root && !s.compacting) {
+        stage = shouldClear(s, config.clearStages, cold);
+        if (stage >= 0) {
+          const wasPendingSince = s.pendingSince;
+          const wasPendingRequests = s.pendingRequests;
+          const budget = clearBudget(s.limit, {
+            clearAtLeast: config.clearAtLeast,
+            keepRecentTokens: config.keepRecentTokens
+          });
+          const result = clearToolOutputs(draft, {
+            keepRecent: config.keepRecent,
+            keepRecentChars: budget.keepRecentChars,
+            minChars: config.minChars,
+            clearAtLeast: budget.clearAtLeast,
+            through: s.clearedThrough
+          });
+          cleared = result.cleared;
+          savedChars = result.savedChars;
+          pendingChars = result.pendingChars;
+          const tracked = trackPending(s, { pendingChars, moved: cleared > 0 });
+          pendingAgeMinutes = tracked.pendingAgeMinutes;
+          burstRequests = tracked.burstRequests;
+          s.lastPendingChars = pendingChars;
+          s.lastSavedChars = savedChars;
+          if (cleared > 0) {
+            s.clearStage = Math.max(s.clearStage ?? 0, stage + 1);
+          }
+          if (result.through !== s.clearedThrough || s.pendingSince !== wasPendingSince || s.pendingRequests !== wasPendingRequests || cleared > 0) {
+            s.clearedThrough = result.through;
+            persist(sessionID, s);
+          }
         }
       }
-      if (stale.neutralized || cleared || pendingChars) {
+      if (stale.neutralized || cleared || pendingChars || stage >= 0) {
         const age = Number(pendingAgeMinutes.toFixed(1));
-        stats({ kind: "dispatch", sessionID, cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, cold, idleMinutes: idleMinutes === null ? null : Number(idleMinutes.toFixed(1)), neutralized: stale.neutralized, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests });
-        awaiting.set(sessionID, { cycle: s.cycle, used: s.used, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests, at: Date.now() });
-        debug(`dispatch ${sessionID} cycle=${s.cycle} cold=${cold} idle=${idleMinutes === null ? "-" : idleMinutes.toFixed(1)}m stale=${stale.neutralized} cleared=${cleared} saved=${savedChars} pending=${pendingChars} pendingAge=${age}m burst=${burstRequests}`);
+        stats({ kind: "dispatch", sessionID, cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, cold, idleMinutes: idleMinutes === null ? null : Number(idleMinutes.toFixed(1)), neutralized: stale.neutralized, stage: stage >= 0 ? stage : null, clearStage: s.clearStage, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests });
+        awaiting.set(sessionID, { cycle: s.cycle, used: s.used, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests, stage: stage >= 0 ? stage : null, clearStage: s.clearStage, at: Date.now() });
+        debug(`dispatch ${sessionID} cycle=${s.cycle} cold=${cold} idle=${idleMinutes === null ? "-" : idleMinutes.toFixed(1)}m stale=${stale.neutralized} stage=${stage} clearStage=${s.clearStage} cleared=${cleared} saved=${savedChars} pending=${pendingChars} pendingAge=${age}m burst=${burstRequests}`);
       }
     };
     slot.handleContext = onContext;
@@ -789,6 +894,8 @@ var index_default = {
                     pendingChars: sent.pendingChars,
                     pendingAgeMinutes: sent.pendingAgeMinutes,
                     burstRequests: sent.burstRequests,
+                    stage: sent.stage,
+                    clearStage: sent.clearStage,
                     input: Number(t.input || 0),
                     cacheRead: Number(t.cache?.read || 0),
                     cacheWrite: Number(t.cache?.write || 0),

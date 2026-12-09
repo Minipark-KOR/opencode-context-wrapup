@@ -30,3 +30,8 @@ test("percentOf falls back to the window for a restored snapshot", () => {
   assert.equal(percentOf({ limit: 200_000 }), 70)
   assert.equal(percentOf({ limit: 64_000 }), 56)
 })
+
+test("the notice carries the configured handoff hint", () => {
+  const text = messagesFor("en").steer(1, 70, "Use the 5-section handoff.")
+  assert.match(text, /Use the 5-section handoff\./)
+})

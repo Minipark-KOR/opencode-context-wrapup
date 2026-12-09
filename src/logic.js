@@ -46,14 +46,23 @@ export function isCold(idleMinutes, thresholdMinutes) {
   return idleMinutes !== null && idleMinutes !== undefined && idleMinutes > thresholdMinutes
 }
 
-export function shouldClear(state, clearAt, cold = false) {
-  if (!state.limit || state.limit <= 0) return false
-  if (state.clearing) return true
+// `clearStages` is an ascending list of window ratios. Each stage clears at
+// most one batch; the state records how many stages are done. Returning the
+// stage index (or -1) lets the caller advance only after a batch actually moved,
+// so a small batch waits inside its stage instead of retrying forever.
+export function shouldClear(state, clearStages, cold = false) {
+  if (!state.limit || state.limit <= 0) return -1
+  // The nudge is the handoff signal. A cache-invalidating clear after it would
+  // spend tokens on a session that is about to end; close the stages instead.
+  if (state.phase === "done") return -1
+  const stages = Array.isArray(clearStages) ? clearStages : [clearStages]
   const ratio = state.used / state.limit
-  if (ratio >= clearAt) return true
-  // The cache is gone, so clearing now costs nothing extra. Clear a little
-  // before the threshold instead of invalidating the fresh cache next request.
-  return cold && ratio >= clearAt - COLD_MARGIN
+  const done = state.clearStage ?? 0
+  for (let i = done; i < stages.length; i += 1) {
+    const at = stages[i] - (cold ? COLD_MARGIN : 0)
+    if (ratio >= at) return i
+  }
+  return -1
 }
 
 export function shouldArm(used, limit, threshold = THRESHOLD, minRemaining = MIN_REMAINING) {
@@ -73,11 +82,17 @@ export function createState(config = {}) {
     // so a notice that survives into a newer cycle can be neutralised.
     cycle: 0,
     needRefresh: true,
-    // Once cleaning has started it stays on for the cycle. Deciding on the
-    // *cleared* size would turn it off again immediately (clear at 60% reports
-    // 57%), and the next uncleared request would jump back over the line,
-    // producing a visible 72% <-> 57% oscillation.
-    clearing: false,
+    // Stages completed in this cycle. Clearing starts at 30% and 60% of the
+    // window, once per stage. A boolean latch made the second stage impossible;
+    // keeping the count also makes a window switch resettable (setWindow).
+    clearStage: 0,
+    // True between compaction.started and compaction.ended. A step that ends
+    // while compaction is in flight must not arm a handoff notice.
+    compacting: false,
+    // Last dispatch's pending/saved, so the nudge line can show what the clear
+    // stages were doing when the notice fired.
+    lastPendingChars: 0,
+    lastSavedChars: 0,
     // Undefined means "derive from the window", so a model switch or a window
     // change does not keep a stale fraction.
     threshold: config.threshold,
@@ -92,6 +107,24 @@ export function createState(config = {}) {
     // moves. Recorded for the same reason as pendingSince.
     pendingRequests: 0,
   }
+}
+
+// Older snapshots only had a boolean latch. Treat it as the stage that had
+// already run: a latch at or above the 60% point means both stages, a latch
+// below it means the 30% stage. A cleared watermark above 30% without a latch
+// means the old 30% clear already ran, so a reload must not clear it again.
+export function migrateState(saved, state = createState()) {
+  Object.assign(state, saved)
+  if (typeof saved.clearStage === "number") return state
+  const ratio = saved.limit > 0 ? saved.used / saved.limit : 0
+  if (saved.clearing) {
+    state.clearStage = ratio >= 0.6 ? 2 : 1
+  } else if (saved.clearedThrough && ratio >= 0.3) {
+    state.clearStage = 1
+  } else {
+    state.clearStage = 0
+  }
+  return state
 }
 
 // Measure how long the pending batch has waited and how many requests carried
@@ -127,12 +160,38 @@ export function beginCycle(state) {
   state.cycle += 1
   // The window shrank; do not clear tool output based on the old size.
   state.used = 0
-  state.clearing = false
+  state.clearStage = 0
   state.clearedThrough = undefined
   // The batch was measured against the old history; age starts over.
   state.pendingSince = 0
   state.pendingRequests = 0
   state.needRefresh = true
+}
+
+// A model switch changes the denominator. A stage is a fraction of the old
+// window; keeping it would clear at a much lower ratio in the new one (seen
+// live: a 200k latch survived into a 1M window and cleared at 7-30%). Reset
+// only the stage; already-cleared results keep their watermark.
+export function setWindow(state, limit) {
+  const next = limit && limit > 0 ? limit : undefined
+  if (state.limit !== next) state.clearStage = 0
+  state.limit = next
+  return state
+}
+
+// [WHY] The 30k-character default was measured on a 200k window. On a 1M
+// window it is under 1% of the context, so the cache-invalidating rewrite buys
+// too little. Scale the batch with the window while keeping the configured
+// floor; on a small window shrink the verbatim suffix so it does not dominate
+// the batch. A configured 0 means "no size gate" and stays 0.
+export function clearBudget(window, { clearAtLeast = 0, keepRecentTokens = 0 } = {}) {
+  const safe = Number.isFinite(window) && window > 0 ? window : 0
+  const scaled = Math.round(safe * 0.02) * 4
+  const suffixTokens = keepRecentTokens > 0 ? Math.min(keepRecentTokens, Math.round(safe * 0.05)) : 0
+  return {
+    clearAtLeast: clearAtLeast > 0 ? Math.max(clearAtLeast, scaled) : 0,
+    keepRecentChars: suffixTokens * 4,
+  }
 }
 
 export function reduce(state, event, actions = []) {
@@ -147,6 +206,8 @@ export function reduce(state, event, actions = []) {
     case "step.ended": {
       state.step += 1
       state.used = event.used ?? 0
+      // A compaction is in flight; its own step must not arm a handoff notice.
+      if (state.compacting) return actions
       if (!state.root || !state.nudges) return actions
       if (state.phase !== "idle") return actions
 
@@ -183,9 +244,13 @@ export function reduce(state, event, actions = []) {
       return actions
 
     case "compaction.started":
-    case "compaction.ended":
       // Compaction is the cycle boundary. If it preempted the turn, the nudge
       // was never seen; do not send a late one. Start again from the next arm point.
+      state.compacting = true
+      beginCycle(state)
+      return actions
+    case "compaction.ended":
+      state.compacting = false
       beginCycle(state)
       return actions
 

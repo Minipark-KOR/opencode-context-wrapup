@@ -9,9 +9,9 @@ sliding into auto-compaction unnoticed.
   fraction that actually armed it.
 - **Steers** the notice into the running turn when a tool call follows, and
   **queues** it at the turn boundary otherwise.
-- From **60%** it clears *old* tool output from the outgoing request, so the
-  wrap-up notice is not the only thing standing between the session and
-  compaction.
+- From **30%** and again at **60%** it clears *old* tool output from the
+  outgoing request (one batch per stage), so the wrap-up notice is not the only
+  thing standing between the session and compaction.
 
 Why 70% and not 78%: measured live on a 200k window, auto-compaction fired at
 84% (168k). A 78% notice (156k) left 12k tokens, two to four minutes at the
@@ -67,7 +67,7 @@ object form to pass options:
       "package": "opencode-context-wrapup",
       "options": {
         "threshold": 0.7,
-        "clearAt": 0.6,
+        "clearStages": [0.3, 0.6],
         "keepRecent": 3,
         "language": "en"
       }
@@ -80,26 +80,30 @@ object form to pass options:
 |---|---|---|
 | `threshold` | derived | Share of the window that triggers the notice; omit to derive it from `compaction.buffer` (0.70 on 160k, 200k and 1M windows) |
 | `minRemaining` | `12000` | Also trigger when fewer tokens than this remain |
-| `clearAt` | `0.6` | Share of the window at which old tool output is cleared |
+| `clearStages` | `[0.3, 0.6]` | Window shares at which old tool output is cleared, one batch per stage |
+| `clearAt` | — | Legacy single-stage override; when set, it replaces `clearStages` |
 | `coldIdleMinutes` | `30` | Idle minutes before a request counts as cold; 30 matches the measured Zen/DeepSeek cache lifetime, and Anthropic's 5-minute cache should set `5` |
 | `keepRecent` | `3` | Most newest tool results kept verbatim |
-| `keepRecentTokens` | `10000` | Size budget (estimated tokens, 4 chars each) for those newest results; `0` disables |
-| `clearAtLeast` | `30000` | New characters that must become eligible before the clearing boundary moves (protects the prompt cache; lower it on small windows) |
+| `keepRecentTokens` | `10000` | Size budget (estimated tokens, 4 chars each) for those newest results; the effective suffix is capped at 5% of the window |
+| `clearAtLeast` | `30000` | Floor for new characters that must become eligible before the clearing boundary moves; the effective budget scales to 2% of the window |
 | `minChars` | `2000` | Results shorter than this are never cleared |
 | `toolClearing` | `true` | Set `false` to keep full tool history |
 | `nudges` | `true` | Set `false` to disable the wrap-up notice |
 | `language` | `"en"` | `"en"` or `"ko"` for the notice text |
+| `handoffHint` | generic | Instruction appended to the wrap-up notice; set it to the project's handoff contract (DevForge: the 5-section `AGENTS.md` §10 handoff) |
 | `debug` | `false` | Write `debug.log` in the data directory |
 | `stats` | `true` | Write `stats.jsonl` in the data directory |
 | `dataDir` | XDG data dir | Override the diagnostics directory |
 
 Environment shortcuts exist for experiments, e.g. `CONTEXT_WRAPUP_THRESHOLD`,
-`CONTEXT_WRAPUP_DEBUG=1`, `CONTEXT_WRAPUP_LANGUAGE=ko`.
+`CONTEXT_WRAPUP_CLEAR_STAGES=0.3,0.6`, `CONTEXT_WRAPUP_DEBUG=1`,
+`CONTEXT_WRAPUP_LANGUAGE=ko`.
 
 ## How it decides
 
 ```
-idle ──threshold──┬─ finish = "tool-calls" ─> steer (inside this turn)
+idle ──30%──> clear one batch ──60%──> clear one batch
+     ──threshold──┬─ finish = "tool-calls" ─> steer (inside this turn)
                   └─ finish = anything else ─> queue (right after this turn)
 
 (one per cycle) ──> done: silent until compaction
@@ -154,11 +158,12 @@ intact, `neutralized=0` on every request after it.
 
 ## Saved state
 
-Per-session state (`phase`, `cycle`, `used`, `limit`, last compaction id) is
-written to `sessions/<sessionID>.json` in the data directory, atomically, after
-every event and every compaction observation. A reload therefore keeps the cycle
-and the window reading instead of starting blind; if the file is missing or
-corrupt, the plugin starts a fresh, safe cycle.
+Per-session state (`phase`, `cycle`, `used`, `limit`, `clearStage`, `armedAt`,
+`compacting`, last compaction id and last pending/saved sizes) is written to
+`sessions/<sessionID>.json` in the data directory, atomically, after every
+event and every compaction observation. A reload therefore keeps the cycle, the
+window reading, and the clear stage instead of starting blind; if the file is
+missing or corrupt, the plugin starts a fresh, safe cycle.
 
 ## Context measurement
 
@@ -210,6 +215,10 @@ refreshes lazily before the next step. Verified live: 200,000 → 1,048,576 →
 switch is still one step behind in one respect: `used` is the previous model's
 reading until the next `step.ended`.
 
+A window switch also resets the clear stage, because the stage is a fraction of
+the old window; the `clearedThrough` watermark stays, so already-cleared output
+is not cleared again.
+
 ## Tool-output clearing
 
 The `context` hook edits the **draft request only**; stored history is untouched.
@@ -217,11 +226,14 @@ Completed tool results other than the newest `keepRecent` are replaced with a
 short note that keeps a restorable hint (the command, path or URL) so the model
 can re-run the tool. The edit is idempotent.
 
-Clearing starts at `clearAt` and then **stays on for the cycle**. Deciding again
-on the cleared size would be wrong: clearing at 60% makes the next request report
-57%, the check would switch clearing off, and the following uncleared request
-would jump back over 60% — a visible 72% ↔ 57% oscillation every turn. The flag
-resets at compaction.
+Clearing has two stages per cycle: the first at `clearStages[0]` (default 30%),
+the second at `clearStages[1]` (default 60%). Each stage moves at most one batch.
+A batch below `clearAtLeast` keeps its stage and retries; a moved batch advances
+the stage, so the same threshold cannot clear again at the lower post-clear
+ratio. After the last stage the plugin stays quiet until compaction. This
+replaces the old boolean latch, which cleared repeatedly after a model/window
+switch: a latch set on a 200k window survived into a 1M window and cleared at
+7-30%.
 
 The cleared set is also **stable between batches**. The first clear is a big
 jump; afterwards the plugin records the last cleared result (`clearedThrough`)
@@ -232,9 +244,9 @@ the prompt cache for a handful of tokens saved — the reason Anthropic's
 restarts the batch.
 
 Both compaction paths share one reset. The history marker matters here: a
-reload that missed the events must still drop the previous cycle's clearing
-latch and watermark, otherwise the new cycle would begin clearing tool output
-at its first request instead of at `clearAt`.
+reload that missed the events must still drop the previous cycle's clear stage
+and watermark, otherwise the new cycle would begin clearing tool output at its
+first request instead of at `clearStages[0]`.
 
 `clearAtLeast` trades one re-read for tokens kept out of every later request.
 A move costs the fixed suffix plus the batch (`S + B`) and then saves `B` per

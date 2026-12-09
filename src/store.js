@@ -29,6 +29,15 @@ export function loadState(dir, sessionID) {
       step: Math.max(0, Math.floor(number(parsed.step, 0))),
       cycle: Math.max(0, Math.floor(number(parsed.cycle, 0))),
       clearing: parsed.clearing === true,
+      // Leave an absent field undefined: the migration in logic.js infers the
+      // stage from the old latch/watermark. Defaulting to 0 here would skip it.
+      clearStage: Number.isFinite(parsed.clearStage)
+        ? Math.max(0, Math.floor(parsed.clearStage))
+        : undefined,
+      compacting: parsed.compacting === true,
+      armedAt: Number.isFinite(parsed.armedAt) ? parsed.armedAt : undefined,
+      lastPendingChars: Math.max(0, number(parsed.lastPendingChars, 0)),
+      lastSavedChars: Math.max(0, number(parsed.lastSavedChars, 0)),
       clearedThrough: typeof parsed.clearedThrough === "string" ? parsed.clearedThrough : undefined,
       used: Math.max(0, number(parsed.used, 0)),
       limit: limit > 0 ? limit : undefined,
@@ -56,6 +65,11 @@ export function saveState(dir, sessionID, state) {
         step: state.step,
         cycle: state.cycle,
         clearing: state.clearing === true,
+        clearStage: state.clearStage ?? 0,
+        compacting: state.compacting === true,
+        armedAt: state.armedAt,
+        lastPendingChars: state.lastPendingChars ?? 0,
+        lastSavedChars: state.lastSavedChars ?? 0,
         clearedThrough: state.clearedThrough,
         used: state.used,
         limit: state.limit,

@@ -7,9 +7,11 @@ import {
   clearToolOutputs,
   cycleOf,
   compactionMarker,
+  describeInput,
   neutralizeStaleNudges,
   nudgeTag,
   partsOf,
+  redactHint,
 } from "../src/edit.js"
 
 const output = (chars) => "x".repeat(chars)
@@ -245,4 +247,20 @@ test("a missing watermark (after compaction) restarts the batch", () => {
   })
   assert.equal(result.cleared, 2)
   assert.equal(result.through, "call-y")
+})
+
+test("the clear hint redacts a bearer token", () => {
+  const hint = describeInput({ command: "curl -H 'Authorization: Bearer abc123' https://x" })
+  assert.equal(hint.includes("abc123"), false)
+  assert.equal(hint.includes("[redacted]"), true)
+})
+
+test("the clear hint redacts a password in a URL", () => {
+  const hint = describeInput({ url: "https://user:pass@example.com/x" })
+  assert.equal(hint.includes("pass"), false)
+  assert.equal(hint.includes("[redacted]"), true)
+})
+
+test("the clear hint keeps a plain command", () => {
+  assert.equal(describeInput({ command: "git status" }), "command=git status")
 })

@@ -1,0 +1,211 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+import plugin from "../src/index.js"
+import { CLEAR_MARK } from "../src/edit.js"
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 20))
+
+function eventQueue() {
+  const queue = []
+  let wake
+  return {
+    push(event) {
+      queue.push(event)
+      wake?.()
+      wake = undefined
+    },
+    async *subscribe({ signal }) {
+      while (!signal.aborted) {
+        if (queue.length) {
+          yield queue.shift()
+          continue
+        }
+        await new Promise((resolve) => {
+          wake = resolve
+          signal.addEventListener("abort", resolve, { once: true })
+        })
+      }
+    },
+  }
+}
+
+function ctxFor(dataDir, events) {
+  let hook
+  const ctx = {
+    options: { dataDir, stats: false, debug: false },
+    app: { version: "test" },
+    session: {
+      get: async () => ({ parentID: null, model: { providerID: "p", id: "m" } }),
+      hook: async (name, fn) => {
+        hook = fn
+        return () => {}
+      },
+      synthetic: async () => {},
+    },
+    model: {
+      list: async () => [
+        { providerID: "p", id: "m", limit: { input: 200_000, context: 200_000 } },
+      ],
+    },
+    event: { subscribe: events.subscribe },
+  }
+  return { ctx, hook: () => hook }
+}
+
+const toolPart = (id, chars) => ({
+  type: "tool",
+  tool: "bash",
+  callID: `call-${id}`,
+  state: { status: "completed", input: { command: `echo ${id}` }, output: "x".repeat(chars) },
+})
+
+test("setup migrates an old clearing state to clearStage", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "context-wrapup-"))
+  const sessionID = "ses_test"
+  await mkdir(join(dataDir, "sessions"), { recursive: true })
+  await writeFile(
+    join(dataDir, "sessions", `${sessionID}.json`),
+    JSON.stringify({ phase: "idle", cycle: 1, clearing: true, used: 1000, limit: 200_000 }),
+  )
+
+  const events = eventQueue()
+  const { ctx, hook } = ctxFor(dataDir, events)
+  const dispose = await plugin.setup(ctx)
+  events.push({
+    type: "session.step.ended",
+    data: { sessionID, tokens: { input: 1 }, finish: "stop" },
+  })
+  await tick()
+  dispose()
+
+  const saved = JSON.parse(
+    await readFile(join(dataDir, "sessions", `${sessionID}.json`), "utf8"),
+  )
+  assert.equal(saved.clearStage, 1)
+  assert.equal(typeof hook(), "function")
+})
+
+test("the context hook clears the first stage and advances it", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "context-wrapup-"))
+  const sessionID = "ses_clear"
+  const events = eventQueue()
+  const { ctx, hook } = ctxFor(dataDir, events)
+  const dispose = await plugin.setup(ctx)
+  const contextHook = hook()
+
+  events.push({ type: "session.step.started", data: { sessionID } })
+  await tick()
+  events.push({
+    type: "session.step.ended",
+    data: { sessionID, tokens: { input: 62_000 }, finish: "stop" },
+  })
+  await tick()
+
+  const messages = [
+    {
+      role: "assistant",
+      parts: [
+        toolPart("a", 20_000),
+        toolPart("b", 20_000),
+        toolPart("c", 20_000),
+        toolPart("d", 20_000),
+      ],
+    },
+  ]
+  contextHook({ sessionID, messages })
+
+  const cleared = messages[0].parts.filter((part) =>
+    part.state.output.startsWith(CLEAR_MARK),
+  )
+  assert.equal(cleared.length, 2)
+  const saved = JSON.parse(
+    await readFile(join(dataDir, "sessions", `${sessionID}.json`), "utf8"),
+  )
+  assert.equal(saved.clearStage, 1)
+  dispose()
+})
+
+test("the nudge fires once and closes the clear stages", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "context-wrapup-"))
+  const sessionID = "ses_nudge"
+  const events = eventQueue()
+  const synthetic = []
+  const { ctx, hook } = ctxFor(dataDir, events)
+  ctx.session.synthetic = async (message) => {
+    synthetic.push(message)
+  }
+  const dispose = await plugin.setup(ctx)
+  const contextHook = hook()
+
+  events.push({ type: "session.step.started", data: { sessionID } })
+  await tick()
+  events.push({
+    type: "session.step.ended",
+    data: { sessionID, tokens: { input: 141_000 }, finish: "stop" },
+  })
+  await tick()
+
+  assert.equal(synthetic.length, 1)
+  assert.match(synthetic[0].text, /70%/)
+
+  const messages = [
+    {
+      role: "assistant",
+      parts: [
+        toolPart("a", 20_000),
+        toolPart("b", 20_000),
+        toolPart("c", 20_000),
+        toolPart("d", 20_000),
+      ],
+    },
+  ]
+  contextHook({ sessionID, messages })
+  const cleared = messages[0].parts.filter((part) =>
+    part.state.output.startsWith(CLEAR_MARK),
+  )
+  assert.equal(cleared.length, 0)
+  dispose()
+})
+
+test("the context hook does not clear while compaction is running", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "context-wrapup-"))
+  const sessionID = "ses_compact"
+  const events = eventQueue()
+  const { ctx, hook } = ctxFor(dataDir, events)
+  const dispose = await plugin.setup(ctx)
+  const contextHook = hook()
+
+  events.push({ type: "session.step.started", data: { sessionID } })
+  await tick()
+  events.push({ type: "session.compaction.started", data: { sessionID } })
+  await tick()
+  // A step during compaction may report a large used count; it must not clear
+  // the draft that is being summarised.
+  events.push({
+    type: "session.step.ended",
+    data: { sessionID, tokens: { input: 141_000 }, finish: "stop" },
+  })
+  await tick()
+
+  const messages = [
+    {
+      role: "assistant",
+      parts: [
+        toolPart("a", 20_000),
+        toolPart("b", 20_000),
+        toolPart("c", 20_000),
+        toolPart("d", 20_000),
+      ],
+    },
+  ]
+  contextHook({ sessionID, messages })
+  const cleared = messages[0].parts.filter((part) =>
+    part.state.output.startsWith(CLEAR_MARK),
+  )
+  assert.equal(cleared.length, 0)
+  dispose()
+})
