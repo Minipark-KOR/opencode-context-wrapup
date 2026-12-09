@@ -271,47 +271,52 @@ export default {
         const high = s.threshold ?? defaultThreshold(s.limit)
         const stages = clampStages(config.clearStages ?? defaultStages(s.limit), high)
         stage = shouldClear(s, stages, cold)
-        if (stage >= 0) {
-          const wasPendingSince = s.pendingSince
-          const wasPendingRequests = s.pendingRequests
-          const budget = clearBudget(
-            s.limit,
-            {
-              clearAtLeast: config.clearAtLeast,
-              keepRecentTokens: config.keepRecentTokens,
-              clearShare: config.clearShare,
-              used: s.used,
-            },
-            { cold },
-          )
-          const result = clearToolOutputs(draft, {
-            keepRecent: config.keepRecent,
-            keepRecentChars: budget.keepRecentChars,
-            minChars: config.minChars,
-            clearAtLeast: budget.clearAtLeast,
-            through: s.clearedThrough,
-          })
-          cleared = result.cleared
-          savedChars = result.savedChars
-          pendingChars = result.pendingChars
-          // Record only: the batch still moves on `clearAtLeast` alone.
-          const tracked = trackPending(s, { pendingChars, moved: cleared > 0 })
-          pendingAgeMinutes = tracked.pendingAgeMinutes
-          burstRequests = tracked.burstRequests
-          s.lastPendingChars = pendingChars
-          s.lastSavedChars = savedChars
-          if (cleared > 0) {
-            s.clearStage = Math.max(s.clearStage ?? 0, stage + 1)
-          }
-          if (
-            result.through !== s.clearedThrough ||
-            s.pendingSince !== wasPendingSince ||
-            s.pendingRequests !== wasPendingRequests ||
-            cleared > 0
-          ) {
-            s.clearedThrough = result.through
-            persist(sessionID, s)
-          }
+        const wasPendingSince = s.pendingSince
+        const wasPendingRequests = s.pendingRequests
+        const budget = clearBudget(
+          s.limit,
+          {
+            clearAtLeast: config.clearAtLeast,
+            keepRecentTokens: config.keepRecentTokens,
+            clearShare: config.clearShare,
+            used: s.used,
+          },
+          { cold },
+        )
+        // Run the pass on every request, not only once a stage is armed: the
+        // draft is rebuilt from stored history, so the settled prefix has to be
+        // re-applied or the cleared output reappears on the next request. With
+        // no stage the boundary never moves (`Infinity`), so the pass only
+        // restores the prefix and measures the waiting batch.
+        const result = clearToolOutputs(draft, {
+          keepRecent: config.keepRecent,
+          keepRecentChars: budget.keepRecentChars,
+          minChars: config.minChars,
+          clearAtLeast: stage >= 0 ? budget.clearAtLeast : Number.POSITIVE_INFINITY,
+          through: s.clearedThrough,
+        })
+        cleared = result.cleared
+        savedChars = result.savedChars
+        pendingChars = result.pendingChars
+        // Record only: the batch still moves on `clearAtLeast` alone. Tracking
+        // before the stage keeps the age from the batch's first request; after
+        // the move it restarts, so a flush rule can be chosen from real cycles.
+        const tracked = trackPending(s, { pendingChars, moved: cleared > 0 })
+        pendingAgeMinutes = tracked.pendingAgeMinutes
+        burstRequests = tracked.burstRequests
+        s.lastPendingChars = pendingChars
+        s.lastSavedChars = savedChars
+        if (cleared > 0) {
+          s.clearStage = Math.max(s.clearStage ?? 0, stage + 1)
+        }
+        if (
+          result.through !== s.clearedThrough ||
+          s.pendingSince !== wasPendingSince ||
+          s.pendingRequests !== wasPendingRequests ||
+          cleared > 0
+        ) {
+          s.clearedThrough = result.through
+          persist(sessionID, s)
         }
       }
 

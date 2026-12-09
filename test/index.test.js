@@ -424,3 +424,79 @@ test("a configured stage above the window's handoff point is clamped, not skippe
   assert.equal(saved.clearStage, 1)
   dispose()
 })
+
+test("the cleared prefix stays cleared on the next request", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "context-wrapup-"))
+  const sessionID = "ses_prefix"
+  const events = eventQueue()
+  const { ctx, hook } = ctxFor(dataDir, events)
+  const dispose = await plugin.setup(ctx)
+  const contextHook = hook()
+
+  const history = () => [
+    {
+      role: "assistant",
+      parts: [toolPart("a", 30_000), toolPart("b", 30_000), toolPart("c", 30_000)],
+    },
+  ]
+
+  events.push({ type: "session.step.started", data: { sessionID } })
+  await tick()
+  events.push({
+    type: "session.step.ended",
+    data: { sessionID, tokens: { input: 120_000 }, finish: "stop" },
+  })
+  await tick()
+
+  const first = history()
+  contextHook({ sessionID, messages: first })
+  assert.ok(first[0].parts.some((part) => part.state.output.startsWith(CLEAR_MARK)))
+
+  // The draft is rebuilt from stored history on every request, so the next one
+  // arrives with the original output again. The settled prefix must be
+  // re-applied; otherwise the clear only lasts a single request.
+  const second = history()
+  contextHook({ sessionID, messages: second })
+  assert.ok(second[0].parts.some((part) => part.state.output.startsWith(CLEAR_MARK)))
+  dispose()
+})
+
+test("the pending batch is measured before the clear stage", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "context-wrapup-"))
+  const sessionID = "ses_pending"
+  const events = eventQueue()
+  const { ctx, hook } = ctxFor(dataDir, events)
+  const dispose = await plugin.setup(ctx)
+  const contextHook = hook()
+
+  events.push({ type: "session.step.started", data: { sessionID } })
+  await tick()
+  events.push({
+    type: "session.step.ended",
+    data: { sessionID, tokens: { input: 60_000 }, finish: "stop" },
+  })
+  await tick()
+
+  const messages = [
+    {
+      role: "assistant",
+      parts: [toolPart("a", 30_000), toolPart("b", 30_000), toolPart("c", 30_000)],
+    },
+  ]
+  // 30% of a 200k window: below the 55% stage, so nothing is cleared, but the
+  // waiting batch is already visible to the flush-rule telemetry.
+  contextHook({ sessionID, messages })
+
+  assert.equal(
+    messages[0].parts.some((part) => part.state.output.startsWith(CLEAR_MARK)),
+    false,
+  )
+  const saved = JSON.parse(
+    await readFile(join(dataDir, "sessions", `${sessionID}.json`), "utf8"),
+  )
+  assert.equal(saved.clearStage, 0)
+  assert.ok(saved.pendingSince > 0)
+  assert.ok(saved.lastPendingChars > 0)
+  assert.equal(saved.pendingRequests, 1)
+  dispose()
+})
