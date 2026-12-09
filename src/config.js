@@ -4,8 +4,9 @@ import { join } from "node:path"
 export const DEFAULTS = Object.freeze({
   threshold: 0.7,
   minRemaining: 12_000,
-  // Two clear passes per cycle: 30% and 60% of the window. The first keeps the
-  // session small early; the second runs before the 70% handoff notice.
+  // Two clear passes per cycle by default. The stages depend on the window
+  // (logic.defaultStages): 30%/60% fits a small window, 45%/60% fits a large
+  // one, where a 30% clear pays a long suffix re-read too early.
   clearStages: [0.3, 0.6],
   // Legacy single-stage override (CONTEXT_WRAPUP_CLEAR_AT). Kept so an old
   // config or experiment does not silently become two passes.
@@ -118,7 +119,7 @@ export function resolveConfig(raw = {}, env = process.env) {
     ? parseStages(source("clearStages"), high)
     : has("clearAt")
       ? [clamp(number(source("clearAt"), DEFAULTS.clearAt), 0, high)]
-      : DEFAULTS.clearStages.map((item) => clamp(item, 0, high))
+      : undefined
   const hintValue = source("handoffHint")
   const handoffHint =
     typeof hintValue === "string" && hintValue.trim() ? hintValue.trim() : DEFAULTS.handoffHint

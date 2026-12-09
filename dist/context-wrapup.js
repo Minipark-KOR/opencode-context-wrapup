@@ -40,6 +40,11 @@ function shouldArm(used, limit, threshold = THRESHOLD, minRemaining = MIN_REMAIN
   if (used >= limit * threshold) return true;
   return limit - used <= minRemaining;
 }
+var LARGE_WINDOW = 2e5;
+function defaultStages(window) {
+  const safe = Number.isFinite(window) && window > 0 ? window : 0;
+  return safe > LARGE_WINDOW ? [0.45, 0.6] : [0.3, 0.6];
+}
 function createState(config = {}) {
   return {
     phase: "idle",
@@ -123,12 +128,14 @@ function setWindow(state, limit) {
   state.limit = next;
   return state;
 }
-function clearBudget(window, { clearAtLeast = 0, keepRecentTokens = 0 } = {}) {
+function clearBudget(window, { clearAtLeast = 0, keepRecentTokens = 0 } = {}, { stage = 0, cold = false } = {}) {
   const safe = Number.isFinite(window) && window > 0 ? window : 0;
-  const scaled = Math.round(safe * 0.02) * 4;
+  const share = stage === 0 ? 0.05 : 0.02;
+  const scaled = Math.round(safe * share) * 4;
   const suffixTokens = keepRecentTokens > 0 ? Math.min(keepRecentTokens, Math.round(safe * 0.05)) : 0;
+  const floor = cold && stage === 0 ? 0 : clearAtLeast > 0 ? Math.max(clearAtLeast, scaled) : 0;
   return {
-    clearAtLeast: clearAtLeast > 0 ? Math.max(clearAtLeast, scaled) : 0,
+    clearAtLeast: floor,
     keepRecentChars: suffixTokens * 4
   };
 }
@@ -358,8 +365,9 @@ import { join } from "node:path";
 var DEFAULTS = Object.freeze({
   threshold: 0.7,
   minRemaining: 12e3,
-  // Two clear passes per cycle: 30% and 60% of the window. The first keeps the
-  // session small early; the second runs before the 70% handoff notice.
+  // Two clear passes per cycle by default. The stages depend on the window
+  // (logic.defaultStages): 30%/60% fits a small window, 45%/60% fits a large
+  // one, where a 30% clear pays a long suffix re-read too early.
   clearStages: [0.3, 0.6],
   // Legacy single-stage override (CONTEXT_WRAPUP_CLEAR_AT). Kept so an old
   // config or experiment does not silently become two passes.
@@ -442,7 +450,7 @@ function resolveConfig(raw = {}, env = process.env) {
   const threshold = explicit === void 0 || explicit === "" ? void 0 : clamp(number(explicit, DEFAULTS.threshold), 0.05, 0.99);
   const high = threshold ?? DEFAULTS.threshold;
   const has = (key) => raw[key] !== void 0 || ENV_KEYS[key] !== void 0 && env[ENV_KEYS[key]] !== void 0 && env[ENV_KEYS[key]] !== "";
-  const clearStages = has("clearStages") ? parseStages(source("clearStages"), high) : has("clearAt") ? [clamp(number(source("clearAt"), DEFAULTS.clearAt), 0, high)] : DEFAULTS.clearStages.map((item) => clamp(item, 0, high));
+  const clearStages = has("clearStages") ? parseStages(source("clearStages"), high) : has("clearAt") ? [clamp(number(source("clearAt"), DEFAULTS.clearAt), 0, high)] : void 0;
   const hintValue = source("handoffHint");
   const handoffHint = typeof hintValue === "string" && hintValue.trim() ? hintValue.trim() : DEFAULTS.handoffHint;
   return {
@@ -798,14 +806,20 @@ var index_default = {
       let burstRequests = 0;
       let stage = -1;
       if (config.toolClearing && s.root && !s.compacting) {
-        stage = shouldClear(s, config.clearStages, cold);
+        const high = s.threshold ?? defaultThreshold(s.limit);
+        const stages = config.clearStages ?? defaultStages(s.limit).map((item) => Math.min(item, high));
+        stage = shouldClear(s, stages, cold);
         if (stage >= 0) {
           const wasPendingSince = s.pendingSince;
           const wasPendingRequests = s.pendingRequests;
-          const budget = clearBudget(s.limit, {
-            clearAtLeast: config.clearAtLeast,
-            keepRecentTokens: config.keepRecentTokens
-          });
+          const budget = clearBudget(
+            s.limit,
+            {
+              clearAtLeast: config.clearAtLeast,
+              keepRecentTokens: config.keepRecentTokens
+            },
+            { stage, cold }
+          );
           const result = clearToolOutputs(draft, {
             keepRecent: config.keepRecent,
             keepRecentChars: budget.keepRecentChars,

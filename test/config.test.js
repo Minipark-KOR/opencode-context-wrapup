@@ -37,8 +37,8 @@ test("an explicit option wins over the environment", () => {
   assert.equal(config.coldIdleMinutes, 30)
 })
 
-test("clear stages default to 30% and 60%", () => {
-  assert.deepEqual(resolveConfig({}, {}).clearStages, [0.3, 0.6])
+test("clear stages are left to the window unless configured", () => {
+  assert.equal(resolveConfig({}, {}).clearStages, undefined)
 })
 
 test("clear stages accept an array, a comma string, and clamp below the handoff", () => {

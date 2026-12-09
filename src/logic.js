@@ -71,6 +71,19 @@ export function shouldArm(used, limit, threshold = THRESHOLD, minRemaining = MIN
   return limit - used <= minRemaining
 }
 
+// The first stage moves the cache boundary earlier than the second, so it
+// re-reads a longer suffix. Measured 2026-12-09 on a 1M window: a 30% clear
+// paid ~200k input tokens and needed ~100 warm requests to repay at the
+// provider's 2% cache-read price. A large window can afford to wait, so the
+// first stage starts later there; a small window keeps 30%, because 45% would
+// sit too close to the 60% stage.
+export const LARGE_WINDOW = 200_000
+
+export function defaultStages(window) {
+  const safe = Number.isFinite(window) && window > 0 ? window : 0
+  return safe > LARGE_WINDOW ? [0.45, 0.6] : [0.3, 0.6]
+}
+
 export function createState(config = {}) {
   return {
     phase: "idle",
@@ -184,12 +197,23 @@ export function setWindow(state, limit) {
 // too little. Scale the batch with the window while keeping the configured
 // floor; on a small window shrink the verbatim suffix so it does not dominate
 // the batch. A configured 0 means "no size gate" and stays 0.
-export function clearBudget(window, { clearAtLeast = 0, keepRecentTokens = 0 } = {}) {
+//
+// The first stage waits for 5% of the window: it is the clear with the longest
+// suffix behind it, so a small batch there pays the re-read for little. A cold
+// request already pays a full read, so the first stage drops the floor instead
+// of delaying a clear that costs nothing extra.
+export function clearBudget(
+  window,
+  { clearAtLeast = 0, keepRecentTokens = 0 } = {},
+  { stage = 0, cold = false } = {},
+) {
   const safe = Number.isFinite(window) && window > 0 ? window : 0
-  const scaled = Math.round(safe * 0.02) * 4
+  const share = stage === 0 ? 0.05 : 0.02
+  const scaled = Math.round(safe * share) * 4
   const suffixTokens = keepRecentTokens > 0 ? Math.min(keepRecentTokens, Math.round(safe * 0.05)) : 0
+  const floor = cold && stage === 0 ? 0 : clearAtLeast > 0 ? Math.max(clearAtLeast, scaled) : 0
   return {
-    clearAtLeast: clearAtLeast > 0 ? Math.max(clearAtLeast, scaled) : 0,
+    clearAtLeast: floor,
     keepRecentChars: suffixTokens * 4,
   }
 }

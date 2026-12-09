@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { beginCycle, clearBudget, createState, defaultThreshold, migrateState, reduce, setWindow, shouldClear, THRESHOLD, trackPending, windowOf } from "../src/logic.js"
+import { beginCycle, clearBudget, createState, defaultStages, defaultThreshold, migrateState, reduce, setWindow, shouldClear, THRESHOLD, trackPending, windowOf } from "../src/logic.js"
 
 const LIMIT = 200_000 // defaultThreshold(200k) is exactly THRESHOLD
 
@@ -315,29 +315,75 @@ test("a window change resets the clear stage but keeps the watermark", () => {
   assert.equal(s.clearStage, 1) // an unchanged window keeps the stage
 })
 
-test("clear budget scales the batch with the window", () => {
-  assert.deepEqual(clearBudget(1_000_000, { clearAtLeast: 30_000, keepRecentTokens: 10_000 }), {
-    clearAtLeast: 80_000,
-    keepRecentChars: 40_000,
-  })
-  assert.deepEqual(clearBudget(200_000, { clearAtLeast: 30_000, keepRecentTokens: 10_000 }), {
-    clearAtLeast: 30_000,
-    keepRecentChars: 40_000,
-  })
+test("clear budget scales the second stage with the window", () => {
+  assert.deepEqual(
+    clearBudget(1_000_000, { clearAtLeast: 30_000, keepRecentTokens: 10_000 }, { stage: 1 }),
+    {
+      clearAtLeast: 80_000,
+      keepRecentChars: 40_000,
+    },
+  )
+  assert.deepEqual(
+    clearBudget(200_000, { clearAtLeast: 30_000, keepRecentTokens: 10_000 }, { stage: 1 }),
+    {
+      clearAtLeast: 30_000,
+      keepRecentChars: 40_000,
+    },
+  )
 })
 
 test("clear budget lowers the recent suffix on a small window", () => {
-  assert.deepEqual(clearBudget(64_000, { clearAtLeast: 30_000, keepRecentTokens: 10_000 }), {
-    clearAtLeast: 30_000,
-    keepRecentChars: 12_800,
-  })
+  assert.deepEqual(
+    clearBudget(64_000, { clearAtLeast: 30_000, keepRecentTokens: 10_000 }, { stage: 1 }),
+    {
+      clearAtLeast: 30_000,
+      keepRecentChars: 12_800,
+    },
+  )
 })
 
 test("clear budget keeps an explicit zero as no size gate", () => {
-  assert.deepEqual(clearBudget(1_000_000, { clearAtLeast: 0, keepRecentTokens: 0 }), {
-    clearAtLeast: 0,
-    keepRecentChars: 0,
-  })
+  assert.deepEqual(
+    clearBudget(1_000_000, { clearAtLeast: 0, keepRecentTokens: 0 }, { stage: 1 }),
+    {
+      clearAtLeast: 0,
+      keepRecentChars: 0,
+    },
+  )
+})
+
+test("the first stage waits for 5% of the window", () => {
+  assert.equal(
+    clearBudget(1_000_000, { clearAtLeast: 30_000, keepRecentTokens: 10_000 }, { stage: 0 })
+      .clearAtLeast,
+    200_000,
+  )
+  assert.equal(
+    clearBudget(200_000, { clearAtLeast: 30_000, keepRecentTokens: 10_000 }, { stage: 0 })
+      .clearAtLeast,
+    40_000,
+  )
+})
+
+test("a cold first stage bypasses the batch floor", () => {
+  assert.equal(
+    clearBudget(
+      1_000_000,
+      { clearAtLeast: 30_000, keepRecentTokens: 10_000 },
+      { stage: 0, cold: true },
+    ).clearAtLeast,
+    0,
+  )
+})
+
+test("the first stage starts at 45% on a large window", () => {
+  assert.deepEqual(defaultStages(1_000_000), [0.45, 0.6])
+  assert.deepEqual(defaultStages(200_001), [0.45, 0.6])
+})
+
+test("the first stage stays at 30% on a small window", () => {
+  assert.deepEqual(defaultStages(200_000), [0.3, 0.6])
+  assert.deepEqual(defaultStages(64_000), [0.3, 0.6])
 })
 
 test("an old clearing latch migrates to the 60% stage", () => {

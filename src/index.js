@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
 
-import { beginCycle, clearBudget, createState, defaultThreshold, isCold, migrateState, reduce, setWindow, shouldClear, trackPending, windowOf } from "./logic.js"
+import { beginCycle, clearBudget, createState, defaultStages, defaultThreshold, isCold, migrateState, reduce, setWindow, shouldClear, trackPending, windowOf } from "./logic.js"
 import { clearToolOutputs, compactionMarker, neutralizeStaleNudges, nudgeTag } from "./edit.js"
 import { resolveConfig } from "./config.js"
 import { claimInstance, contextHookHandler, releaseInstance, settleInstance } from "./instance.js"
@@ -265,18 +265,24 @@ export default {
       let burstRequests = 0
       let stage = -1
       if (config.toolClearing && s.root && !s.compacting) {
-        // Stages are one-way within a cycle: 30% clears once, 60% clears once.
-        // A batch smaller than `clearAtLeast` keeps its stage and retries on the
-        // next request; a moved batch advances the stage so the same threshold
-        // does not clear again at the lower post-clear ratio.
-        stage = shouldClear(s, config.clearStages, cold)
+        // Stages are one-way within a cycle: the first at `clearStages[0]`, the
+        // second at 60%. A batch smaller than the stage floor keeps its stage and
+        // retries on the next request; a moved batch advances the stage so the
+        // same threshold does not clear again at the lower post-clear ratio.
+        const high = s.threshold ?? defaultThreshold(s.limit)
+        const stages = config.clearStages ?? defaultStages(s.limit).map((item) => Math.min(item, high))
+        stage = shouldClear(s, stages, cold)
         if (stage >= 0) {
           const wasPendingSince = s.pendingSince
           const wasPendingRequests = s.pendingRequests
-          const budget = clearBudget(s.limit, {
-            clearAtLeast: config.clearAtLeast,
-            keepRecentTokens: config.keepRecentTokens,
-          })
+          const budget = clearBudget(
+            s.limit,
+            {
+              clearAtLeast: config.clearAtLeast,
+              keepRecentTokens: config.keepRecentTokens,
+            },
+            { stage, cold },
+          )
           const result = clearToolOutputs(draft, {
             keepRecent: config.keepRecent,
             keepRecentChars: budget.keepRecentChars,
