@@ -255,11 +255,14 @@ reload that missed the events must still drop the previous cycle's clear stage
 and watermark, otherwise the new cycle would begin clearing tool output at its
 first request instead of at `clearStages[0]`.
 
-`clearAtLeast` trades one re-read for tokens kept out of every later request.
-A move costs the fixed suffix plus the batch (`S + B`) and then saves `B` per
-request until the next move. On a 200k window a 20k-character batch reclaimed
-3.9k tokens but re-read 20.4k, because the newest three results alone were ~18k
-tokens: that suffix is re-read on every move no matter how small the batch.
+A move pays the suffix after the first cleared result at full input and saves
+the batch at the provider's cache-read price on every later request. The
+balance is the suffix-to-batch ratio, not the batch size alone: at the measured
+2% read price, a move repays after `suffix / (0.02 * batch)` requests. On a 1M
+window a 30% clear of 60-100k tokens re-read ~200k input tokens, so it needed
+99-170 warm requests; both observed clears were the session's last request.
+Clearing pays when the request is already cold (the full read happens anyway)
+or when it avoids compaction, not as a per-request token saving.
 
 The suffix is therefore capped by size as well as count. `keepRecentTokens`
 (default 10k, ~40k characters) keeps the newest results verbatim up to that
@@ -268,13 +271,10 @@ every move. The newest result is always kept even if it alone exceeds the
 budget — clearing what the model just received would be worse than the extra
 suffix.
 
-With the suffix at ~10k tokens (`S`) a 30k-character batch (`B` ≈ 7.5k) breaks
-even after ~2.3 requests. New output accumulates a 30k batch in roughly 20
-requests, so two 30k moves per 60k of output cost one extra ~17.5k re-read but
-save the first 7.5k on ~20 requests (~150k) before the second move. Larger
-batches have fewer re-reads and a higher cache-hit rate, but keep those tokens
-in every prompt for longer; 30k is the balance for a 200k window. Lower it on
-small windows.
+That is why the first stage waits for 5% of the window and why a cold request
+drops the floor instead of waiting: a small first batch pays the whole suffix
+for little, and a cold request pays that suffix anyway. On a 200k window the
+floor is 10k tokens; above it the first stage starts at 45% instead of 30%.
 
 The plugin also records how long the pending batch has been waiting
 (`pendingSince` in the session state, `pendingAgeMinutes` in `dispatch` lines)
@@ -339,7 +339,9 @@ Written to `${XDG_DATA_HOME:-~/.local/share}/opencode/context-wrapup/`:
   starts after it (the request that actually carries the moved boundary), with
   that step's `input`, `cacheRead`, `cacheWrite`, and `output`, which is what
   shows the cache miss a move costs, next to `usedBefore` — the size at
-  dispatch. `usedBefore - (input + cacheRead + cacheWrite)` is the drop; it is
+  dispatch. It also carries `cold` and `idleMinutes`, the cache state of the
+  request before the move, so a result can be priced without guessing whether
+  the prefix would have been a cache read. `usedBefore - (input + cacheRead + cacheWrite)` is the drop; it is
   *at least* `savedChars / 3.4`, plus the previous step's own output and
   reasoning, which ride into the next prompt. A drop that is missing or far
   too small means the result did not carry the move and must not be read as its
