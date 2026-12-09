@@ -270,7 +270,14 @@ export default {
         // same threshold does not clear again at the lower post-clear ratio.
         const high = s.threshold ?? defaultThreshold(s.limit)
         const stages = clampStages(config.clearStages ?? defaultStages(s.limit), high)
-        stage = shouldClear(s, stages, cold)
+        // The batch age is measured from `pendingSince` before this request's
+        // pass, so a session that declined the notice can clear once the batch
+        // goes stale. `trackPending` below derives the same value and records it.
+        pendingAgeMinutes = s.pendingSince ? (Date.now() - s.pendingSince) / 60_000 : 0
+        stage = shouldClear(s, stages, cold, {
+          postNudgeAgeMinutes: config.postNudgeAgeMinutes,
+          pendingAgeMinutes,
+        })
         const wasPendingSince = s.pendingSince
         const wasPendingRequests = s.pendingRequests
         const budget = clearBudget(

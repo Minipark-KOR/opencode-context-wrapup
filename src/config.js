@@ -20,6 +20,11 @@ export const DEFAULTS = Object.freeze({
   // hours. Anthropic's ephemeral cache is 5 minutes and has its own TTL, so
   // set it explicitly there instead of relying on this default.
   coldIdleMinutes: 30,
+  // After the notice, the stages are normally closed: the session is about to
+  // hand off, so another cache-invalidating clear would be wasted. A session
+  // that declines the handoff keeps working, so allow one more move once the
+  // pending batch has waited this long. 0 keeps the old behavior.
+  postNudgeAgeMinutes: 20,
   keepRecent: 3,
   // Size budget for the newest results that stay verbatim, in estimated
   // tokens (4 chars each). A move re-reads this suffix, so three large outputs
@@ -51,6 +56,7 @@ const ENV_KEYS = {
   clearStages: "CONTEXT_WRAPUP_CLEAR_STAGES",
   clearAt: "CONTEXT_WRAPUP_CLEAR_AT",
   coldIdleMinutes: "CONTEXT_WRAPUP_COLD_IDLE_MINUTES",
+  postNudgeAgeMinutes: "CONTEXT_WRAPUP_POST_NUDGE_AGE_MINUTES",
   keepRecent: "CONTEXT_WRAPUP_KEEP_RECENT",
   keepRecentTokens: "CONTEXT_WRAPUP_KEEP_RECENT_TOKENS",
   clearAtLeast: "CONTEXT_WRAPUP_CLEAR_AT_LEAST",
@@ -132,6 +138,7 @@ export function resolveConfig(raw = {}, env = process.env) {
     minRemaining: Math.max(0, number(source("minRemaining"), DEFAULTS.minRemaining)),
     clearStages,
     coldIdleMinutes: clamp(number(source("coldIdleMinutes"), DEFAULTS.coldIdleMinutes), 1, 24 * 60),
+    postNudgeAgeMinutes: clamp(number(source("postNudgeAgeMinutes"), DEFAULTS.postNudgeAgeMinutes), 0, 120),
     keepRecent: Math.max(0, Math.floor(number(source("keepRecent"), DEFAULTS.keepRecent))),
     keepRecentTokens: Math.max(0, Math.floor(number(source("keepRecentTokens"), DEFAULTS.keepRecentTokens))),
     clearAtLeast: Math.max(0, Math.floor(number(source("clearAtLeast"), DEFAULTS.clearAtLeast))),

@@ -58,6 +58,16 @@ test("a legacy clearAt is one stage, not two", () => {
   assert.deepEqual(resolveConfig({}, { CONTEXT_WRAPUP_CLEAR_AT: "0.55" }).clearStages, [0.55])
 })
 
+test("the post-notice clear defaults on after 20 minutes and can be disabled", () => {
+  assert.equal(resolveConfig({}, {}).postNudgeAgeMinutes, 20)
+  assert.equal(
+    resolveConfig({}, { CONTEXT_WRAPUP_POST_NUDGE_AGE_MINUTES: "45" }).postNudgeAgeMinutes,
+    45,
+  )
+  assert.equal(resolveConfig({ postNudgeAgeMinutes: 0 }, {}).postNudgeAgeMinutes, 0)
+  assert.equal(resolveConfig({ postNudgeAgeMinutes: 999 }, {}).postNudgeAgeMinutes, 120)
+})
+
 test("handoff hint defaults to the project protocol", () => {
   assert.match(resolveConfig({}, {}).handoffHint, /project's handoff protocol/i)
 })

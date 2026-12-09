@@ -284,6 +284,78 @@ test("clearing stops once the nudge is armed", () => {
   assert.equal(shouldClear(s, [0.3, 0.6]), -1)
 })
 
+test("after the notice, a stale batch clears once", () => {
+  const s = createState()
+  s.limit = 200_000
+  s.used = 150_000
+  s.clearStage = 1 // the 55% stage already moved
+  s.phase = "done"
+  assert.equal(
+    shouldClear(s, [0.55], false, { postNudgeAgeMinutes: 20, pendingAgeMinutes: 21 }),
+    1,
+  )
+})
+
+test("after the notice, a fresh batch waits", () => {
+  const s = createState()
+  s.limit = 200_000
+  s.used = 150_000
+  s.clearStage = 1
+  s.phase = "done"
+  assert.equal(
+    shouldClear(s, [0.55], false, { postNudgeAgeMinutes: 20, pendingAgeMinutes: 5 }),
+    -1,
+  )
+})
+
+test("after the notice, a cold request clears without waiting", () => {
+  const s = createState()
+  s.limit = 200_000
+  s.used = 150_000
+  s.clearStage = 1
+  s.phase = "done"
+  assert.equal(
+    shouldClear(s, [0.55], true, { postNudgeAgeMinutes: 20, pendingAgeMinutes: 0 }),
+    1,
+  )
+})
+
+test("the post-notice move is allowed only once", () => {
+  const s = createState()
+  s.limit = 200_000
+  s.used = 150_000
+  s.clearStage = 2 // the post-notice move already advanced the stage
+  s.phase = "done"
+  assert.equal(
+    shouldClear(s, [0.55], true, { postNudgeAgeMinutes: 20, pendingAgeMinutes: 99 }),
+    -1,
+  )
+})
+
+test("postNudgeAgeMinutes 0 keeps the stages closed", () => {
+  const s = createState()
+  s.limit = 200_000
+  s.used = 150_000
+  s.clearStage = 1
+  s.phase = "done"
+  assert.equal(
+    shouldClear(s, [0.55], true, { postNudgeAgeMinutes: 0, pendingAgeMinutes: 99 }),
+    -1,
+  )
+})
+
+test("a step that jumps past the arm point still gets its skipped stage", () => {
+  const s = createState()
+  s.limit = 200_000
+  s.used = 150_000
+  s.clearStage = 0 // the 55% stage never armed: one step crossed it
+  s.phase = "done"
+  assert.equal(
+    shouldClear(s, [0.55], false, { postNudgeAgeMinutes: 20, pendingAgeMinutes: 25 }),
+    0,
+  )
+})
+
 test("a cold cache arms the next stage five points early", () => {
   const s = createState()
   s.limit = 200_000

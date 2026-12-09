@@ -50,14 +50,31 @@ export function isCold(idleMinutes, thresholdMinutes) {
 // most one batch; the state records how many stages are done. Returning the
 // stage index (or -1) lets the caller advance only after a batch actually moved,
 // so a small batch waits inside its stage instead of retrying forever.
-export function shouldClear(state, clearStages, cold = false) {
+//
+// The notice normally closes the stages: a cache-invalidating clear after the
+// handoff signal spends tokens on a session that is about to end. A session that
+// declines the handoff and keeps working is the exception — it would otherwise
+// run from the notice to compaction without clearing the stale output that
+// degrades focus. With `postNudgeAgeMinutes > 0`, one extra move is allowed once
+// the pending batch has waited that long, or immediately on a cold request.
+// The returned index is `stages.length`, past every ratio stage, so the caller
+// records a move that the loop below cannot arm again; a `clearStage` above
+// `stages.length` means that one post-notice move already happened.
+export function shouldClear(
+  state,
+  clearStages,
+  cold = false,
+  { postNudgeAgeMinutes = 0, pendingAgeMinutes = 0 } = {},
+) {
   if (!state.limit || state.limit <= 0) return -1
-  // The nudge is the handoff signal. A cache-invalidating clear after it would
-  // spend tokens on a session that is about to end; close the stages instead.
-  if (state.phase === "done") return -1
   const stages = Array.isArray(clearStages) ? clearStages : [clearStages]
-  const ratio = state.used / state.limit
   const done = state.clearStage ?? 0
+  if (state.phase === "done") {
+    if (postNudgeAgeMinutes <= 0 || done > stages.length) return -1
+    if (!cold && pendingAgeMinutes < postNudgeAgeMinutes) return -1
+    return Math.min(done, stages.length)
+  }
+  const ratio = state.used / state.limit
   for (let i = done; i < stages.length; i += 1) {
     const at = stages[i] - (cold ? COLD_MARGIN : 0)
     if (ratio >= at) return i

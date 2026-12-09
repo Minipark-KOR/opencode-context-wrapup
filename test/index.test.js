@@ -217,7 +217,7 @@ test("a dispatch result records the cold flag of the request it follows", async 
   dispose()
 })
 
-test("the nudge fires once and closes the clear stages", async () => {
+test("the notice waits for a fresh batch instead of clearing at once", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "context-wrapup-"))
   const sessionID = "ses_nudge"
   const events = eventQueue()
@@ -256,6 +256,105 @@ test("the nudge fires once and closes the clear stages", async () => {
     part.state.output.startsWith(CLEAR_MARK),
   )
   assert.equal(cleared.length, 0)
+  dispose()
+})
+
+test("a declined notice clears a stale batch once, not on every request", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "context-wrapup-"))
+  const sessionID = "ses_post_notice"
+  await mkdir(join(dataDir, "sessions"), { recursive: true })
+  await writeFile(
+    join(dataDir, "sessions", `${sessionID}.json`),
+    JSON.stringify({
+      phase: "done", // the notice fired and the session kept working
+      step: 8,
+      root: true,
+      limit: 200_000,
+      used: 100_000,
+      cycle: 0,
+      clearStage: 1, // the 55% stage already moved
+      pendingSince: Date.now() - 25 * 60_000,
+      updatedAt: Date.now(),
+    }),
+  )
+
+  const events = eventQueue()
+  const { ctx, hook } = ctxFor(dataDir, events)
+  ctx.options.stats = true
+  const dispose = await plugin.setup(ctx)
+  const contextHook = hook()
+  const draft = () => [
+    { role: "assistant", parts: ["a", "b", "c", "d", "e"].map((id) => toolPart(id, 20_000)) },
+  ]
+
+  const first = draft()
+  contextHook({ sessionID, messages: first })
+  // 60k eligible characters clear against the 40k share gate; the batch waited
+  // 25 minutes past the notice, so this one extra move is allowed.
+  assert.equal(
+    first[0].parts.filter((part) => part.state.output.startsWith(CLEAR_MARK)).length,
+    3,
+  )
+  const saved = JSON.parse(
+    await readFile(join(dataDir, "sessions", `${sessionID}.json`), "utf8"),
+  )
+  assert.equal(saved.clearStage, 2)
+
+  // The next request replays the cleared prefix but does not move again: the
+  // dispatch line records no stage and no new savings.
+  const second = draft()
+  contextHook({ sessionID, messages: second })
+  const dispatches = (await readFile(join(dataDir, "stats.jsonl"), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line))
+    .filter((line) => line.kind === "dispatch" && line.sessionID === sessionID)
+  assert.equal(dispatches.length, 1)
+  assert.equal(dispatches[0].stage, 1)
+  assert.equal(dispatches[0].cleared, 3)
+  const after = JSON.parse(
+    await readFile(join(dataDir, "sessions", `${sessionID}.json`), "utf8"),
+  )
+  assert.equal(after.clearStage, 2)
+  dispose()
+})
+
+test("a fresh batch after the notice still waits", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "context-wrapup-"))
+  const sessionID = "ses_post_notice_fresh"
+  await mkdir(join(dataDir, "sessions"), { recursive: true })
+  await writeFile(
+    join(dataDir, "sessions", `${sessionID}.json`),
+    JSON.stringify({
+      phase: "done",
+      step: 8,
+      root: true,
+      limit: 200_000,
+      used: 100_000,
+      cycle: 0,
+      clearStage: 1,
+      pendingSince: Date.now() - 60_000,
+      updatedAt: Date.now(),
+    }),
+  )
+
+  const events = eventQueue()
+  const { ctx, hook } = ctxFor(dataDir, events)
+  const dispose = await plugin.setup(ctx)
+  const contextHook = hook()
+  const messages = [
+    { role: "assistant", parts: ["a", "b", "c", "d", "e"].map((id) => toolPart(id, 20_000)) },
+  ]
+  contextHook({ sessionID, messages })
+
+  const cleared = messages[0].parts.filter((part) =>
+    part.state.output.startsWith(CLEAR_MARK),
+  )
+  assert.equal(cleared.length, 0)
+  const saved = JSON.parse(
+    await readFile(join(dataDir, "sessions", `${sessionID}.json`), "utf8"),
+  )
+  assert.equal(saved.clearStage, 1)
   dispose()
 })
 

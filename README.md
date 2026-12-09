@@ -9,14 +9,16 @@ sliding into auto-compaction unnoticed.
   fraction that actually armed it.
 - **Steers** the notice into the running turn when a tool call follows, and
   **queues** it at the turn boundary otherwise.
-- At **55%** of the window it moves the clearing boundary once per cycle: old
-  tool output is replaced in the outgoing request, and the cleared prefix is
-  re-applied on every later request so it cannot reappear. A warm move rewrites
-  the prompt and invalidates the cached prefix, so it only moves when the stale
-  batch is at least **10% of the live context**; a cold request (the cache
-  already expired) skips that gate and fires five points early. Clearing is
-  hygiene, not token payback: measured 2026-12-09, a warm move cost 3–5 cents,
-  while stale tool output is what degrades focus as the context grows.
+- At **55%** of the window it moves the clearing boundary: old tool output is
+  replaced in the outgoing request, and the cleared prefix is re-applied on
+  every later request so it cannot reappear. A warm move rewrites the prompt
+  and invalidates the cached prefix, so it only moves when the stale batch is at
+  least **10% of the live context**; a cold request (the cache already expired)
+  skips that gate and fires five points early. After the wrap-up notice the
+  stages close, with one exception: a session that declines the handoff may
+  clear one more batch once it has waited 20 minutes (`postNudgeAgeMinutes`).
+  Clearing is hygiene, not token payback: measured 2026-12-09, a warm move cost
+  3–5 cents, while stale tool output is what degrades focus as the context grows.
 
 Why 70% and not 78%: measured live on a 200k window, auto-compaction fired at
 84% (168k). A 78% notice (156k) left 12k tokens, two to four minutes at the
@@ -106,6 +108,7 @@ object form to pass options:
 | `clearShare` | `0.1` | A warm move must clear at least this share of the live context; `0` disables the gate. It bounds the cache loss; it does not guarantee payback |
 | `clearAt` | — | Legacy single-stage override; when set, it replaces `clearStages` |
 | `coldIdleMinutes` | `30` | Idle minutes before a request counts as cold; 30 matches the measured Zen/DeepSeek cache lifetime, and Anthropic's 5-minute cache should set `5` |
+| `postNudgeAgeMinutes` | `20` | After the wrap-up notice, allow one extra move once the pending batch has waited this long (0 disables it; a cold request skips the wait) |
 | `keepRecent` | `3` | Most newest tool results kept verbatim |
 | `keepRecentTokens` | `10000` | Size budget (estimated tokens, 4 chars each) for those newest results; the effective suffix is capped at 5% of the window |
 | `clearAtLeast` | `30000` | Absolute floor of new characters that must become eligible before the clearing boundary moves; the live-context share above applies on top. `0` drops only this floor, not the share |
@@ -120,7 +123,8 @@ object form to pass options:
 
 Environment shortcuts exist for experiments, e.g. `CONTEXT_WRAPUP_THRESHOLD`,
 `CONTEXT_WRAPUP_CLEAR_STAGES=0.55`, `CONTEXT_WRAPUP_CLEAR_SHARE=0.1`,
-`CONTEXT_WRAPUP_DEBUG=1`, `CONTEXT_WRAPUP_LANGUAGE=ko`.
+`CONTEXT_WRAPUP_POST_NUDGE_AGE_MINUTES=20`, `CONTEXT_WRAPUP_DEBUG=1`,
+`CONTEXT_WRAPUP_LANGUAGE=ko`.
 
 ## How it decides
 
@@ -255,16 +259,18 @@ Completed tool results other than the newest `keepRecent` are replaced with a
 short note that keeps a restorable hint (the command, path or URL) so the model
 can re-run the tool. The edit is idempotent.
 
-The boundary moves once per cycle, at 55% of the window (`clearStages`). A warm
+The boundary first moves at 55% of the window (`clearStages`), once per cycle
+plus the conditional post-notice move described below. A warm
 move rewrites the prompt and invalidates the cached prefix, so it only moves
 when the stale batch would remove at least `clearShare` (10%) of the live
 context; a batch below the gate keeps its stage and retries on a later request,
 and a moved batch advances the stage so the same threshold cannot clear again at
 the post-clear ratio. A cold request already pays a full read, so it skips the
 gate and fires five points early. After the move the plugin does not move the
-boundary again until compaction, but it re-applies the cleared prefix on every
-request: the draft is rebuilt from stored history, so skipping that pass would
-bring the output back on the next request.
+boundary again in that cycle, with one exception for a session that declines the
+notice (below), but it re-applies the cleared prefix on every request: the draft
+is rebuilt from stored history, so skipping that pass would bring the output
+back on the next request.
 
 Clearing is hygiene rather than token payback: at a 2% cache-read price a move
 costs a few cents, while stale tool output is what degrades focus as the
@@ -310,17 +316,26 @@ for little, and a cold request pays that suffix anyway. The stage itself is
 55% on every window; a configured stage above the window's derived handoff
 point is clamped at runtime, so it cannot sit behind the notice and never fire.
 
+Once the notice fires, the stages close: a cache-invalidating move on a session
+that is about to hand off is wasted. A session that declines the handoff and
+keeps working is the exception — otherwise it would run from 70% to compaction
+without clearing the stale output that degrades it. With `postNudgeAgeMinutes`
+(default 20) one more move is allowed once the pending batch has waited that
+long, or immediately when the request is cold. It still has to pass the share
+gate, and it advances `clearStage` past the last stage, so it happens at most
+once per cycle; a step that jumped over 55% gets the stage it skipped.
+
 The plugin also records how long the pending batch has been waiting, starting
 at its first request rather than only after 55% (`pendingSince` in the session
 state, `pendingAgeMinutes` in `dispatch` lines), and how many requests carried
-it (`pendingRequests` / `burstRequests`).
-Nothing acts on it yet: the boundary still moves on size alone. The age and
-burst length are there so a time-based flush can be justified from real cycles —
-whether pending output regularly sits through a warm window, and whether
-clearing it saved more than the extra `input` the move cost. Each `dispatch`
+it (`pendingRequests` / `burstRequests`). The post-notice move is the one rule
+that reads the age; the share gate still decides whether the batch is worth the
+move. The burst length is recorded for the same reason, and each `dispatch`
 line is paired with the `dispatchResult` line for the next step — the request
 that actually carries the moved boundary — which reports that step's `input`,
-`cacheRead`, `cacheWrite`, and `output`.
+`cacheRead`, `cacheWrite`, and `output`. Together they show whether pending
+output sat through a warm window and whether clearing it saved more than the
+extra `input` the move cost.
 
 Clearing invalidates the KV-cache prefix from the first cleared result: that one
 request shows more `input` and less `cache.read`, while the total context drops.
