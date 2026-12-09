@@ -23,12 +23,16 @@ var COLD_MARGIN = 0.05;
 function isCold(idleMinutes, thresholdMinutes) {
   return idleMinutes !== null && idleMinutes !== void 0 && idleMinutes > thresholdMinutes;
 }
-function shouldClear(state, clearStages, cold = false) {
+function shouldClear(state, clearStages, cold = false, { postNudgeAgeMinutes = 0, pendingAgeMinutes = 0 } = {}) {
   if (!state.limit || state.limit <= 0) return -1;
-  if (state.phase === "done") return -1;
   const stages = Array.isArray(clearStages) ? clearStages : [clearStages];
-  const ratio = state.used / state.limit;
   const done = state.clearStage ?? 0;
+  if (state.phase === "done") {
+    if (postNudgeAgeMinutes <= 0 || done > stages.length) return -1;
+    if (!cold && pendingAgeMinutes < postNudgeAgeMinutes) return -1;
+    return Math.min(done, stages.length);
+  }
+  const ratio = state.used / state.limit;
   for (let i = done; i < stages.length; i += 1) {
     const at = stages[i] - (cold ? COLD_MARGIN : 0);
     if (ratio >= at) return i;
@@ -382,6 +386,11 @@ var DEFAULTS = Object.freeze({
   // hours. Anthropic's ephemeral cache is 5 minutes and has its own TTL, so
   // set it explicitly there instead of relying on this default.
   coldIdleMinutes: 30,
+  // After the notice, the stages are normally closed: the session is about to
+  // hand off, so another cache-invalidating clear would be wasted. A session
+  // that declines the handoff keeps working, so allow one more move once the
+  // pending batch has waited this long. 0 keeps the old behavior.
+  postNudgeAgeMinutes: 20,
   keepRecent: 3,
   // Size budget for the newest results that stay verbatim, in estimated
   // tokens (4 chars each). A move re-reads this suffix, so three large outputs
@@ -411,6 +420,7 @@ var ENV_KEYS = {
   clearStages: "CONTEXT_WRAPUP_CLEAR_STAGES",
   clearAt: "CONTEXT_WRAPUP_CLEAR_AT",
   coldIdleMinutes: "CONTEXT_WRAPUP_COLD_IDLE_MINUTES",
+  postNudgeAgeMinutes: "CONTEXT_WRAPUP_POST_NUDGE_AGE_MINUTES",
   keepRecent: "CONTEXT_WRAPUP_KEEP_RECENT",
   keepRecentTokens: "CONTEXT_WRAPUP_KEEP_RECENT_TOKENS",
   clearAtLeast: "CONTEXT_WRAPUP_CLEAR_AT_LEAST",
@@ -462,6 +472,7 @@ function resolveConfig(raw = {}, env = process.env) {
     minRemaining: Math.max(0, number(source("minRemaining"), DEFAULTS.minRemaining)),
     clearStages,
     coldIdleMinutes: clamp(number(source("coldIdleMinutes"), DEFAULTS.coldIdleMinutes), 1, 24 * 60),
+    postNudgeAgeMinutes: clamp(number(source("postNudgeAgeMinutes"), DEFAULTS.postNudgeAgeMinutes), 0, 120),
     keepRecent: Math.max(0, Math.floor(number(source("keepRecent"), DEFAULTS.keepRecent))),
     keepRecentTokens: Math.max(0, Math.floor(number(source("keepRecentTokens"), DEFAULTS.keepRecentTokens))),
     clearAtLeast: Math.max(0, Math.floor(number(source("clearAtLeast"), DEFAULTS.clearAtLeast))),
@@ -813,7 +824,11 @@ var index_default = {
       if (config.toolClearing && s.root && !s.compacting) {
         const high = s.threshold ?? defaultThreshold(s.limit);
         const stages = clampStages(config.clearStages ?? defaultStages(s.limit), high);
-        stage = shouldClear(s, stages, cold);
+        pendingAgeMinutes = s.pendingSince ? (Date.now() - s.pendingSince) / 6e4 : 0;
+        stage = shouldClear(s, stages, cold, {
+          postNudgeAgeMinutes: config.postNudgeAgeMinutes,
+          pendingAgeMinutes
+        });
         const wasPendingSince = s.pendingSince;
         const wasPendingRequests = s.pendingRequests;
         const budget = clearBudget(
