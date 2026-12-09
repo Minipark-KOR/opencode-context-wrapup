@@ -80,6 +80,14 @@ export function defaultStages(_window) {
   return [0.55]
 }
 
+// `clearStages` from config is clamped to the handoff point when it is parsed,
+// but the handoff point itself is derived from the window unless configured.
+// A stage above that derived point would never fire (the nudge arms first), so
+// clamp again against the window the session actually reports.
+export function clampStages(stages, high) {
+  return stages.map((at) => Math.min(at, high)).filter((at) => at > 0)
+}
+
 export function createState(config = {}) {
   return {
     phase: "idle",
@@ -195,8 +203,10 @@ export function setWindow(state, limit) {
 // default share is 10% of the tokens the session currently carries; Anthropic's
 // documented example clears 5k of a 30k trigger (about 17%), and this
 // provider's cache read is 2%, five times cheaper than the 10% multiplier.
-// `clearAtLeast` stays as an absolute character floor, and a configured 0 means
-// "no size gate". A cold request already pays the full read, so it skips both.
+// `clearAtLeast` is the absolute character floor; `clearShare` is a second,
+// relative floor on the live context. A configured 0 turns off only the
+// absolute floor, so a share can still keep a tiny batch from paying the cache
+// invalidation. A cold request already pays the full read, so it skips both.
 export function clearBudget(
   window,
   { clearAtLeast = 0, keepRecentTokens = 0, clearShare = 0, used = 0 } = {},
@@ -205,7 +215,7 @@ export function clearBudget(
   const safe = Number.isFinite(window) && window > 0 ? window : 0
   const suffixTokens = keepRecentTokens > 0 ? Math.min(keepRecentTokens, Math.round(safe * 0.05)) : 0
   const shareFloor = used > 0 && clearShare > 0 ? Math.round(used * clearShare) * 4 : 0
-  const floor = cold || clearAtLeast === 0 ? 0 : Math.max(clearAtLeast, shareFloor)
+  const floor = cold ? 0 : Math.max(clearAtLeast, shareFloor)
   return {
     clearAtLeast: floor,
     keepRecentChars: suffixTokens * 4,

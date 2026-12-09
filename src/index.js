@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
 
-import { beginCycle, clearBudget, createState, defaultStages, defaultThreshold, isCold, migrateState, reduce, setWindow, shouldClear, trackPending, windowOf } from "./logic.js"
+import { beginCycle, clampStages, clearBudget, createState, defaultStages, defaultThreshold, isCold, migrateState, reduce, setWindow, shouldClear, trackPending, windowOf } from "./logic.js"
 import { clearToolOutputs, compactionMarker, neutralizeStaleNudges, nudgeTag } from "./edit.js"
 import { resolveConfig } from "./config.js"
 import { claimInstance, contextHookHandler, releaseInstance, settleInstance } from "./instance.js"
@@ -269,7 +269,7 @@ export default {
         // stage and retries on a later request; a moved batch advances it so the
         // same threshold does not clear again at the lower post-clear ratio.
         const high = s.threshold ?? defaultThreshold(s.limit)
-        const stages = config.clearStages ?? defaultStages(s.limit).map((item) => Math.min(item, high))
+        const stages = clampStages(config.clearStages ?? defaultStages(s.limit), high)
         stage = shouldClear(s, stages, cold)
         if (stage >= 0) {
           const wasPendingSince = s.pendingSince

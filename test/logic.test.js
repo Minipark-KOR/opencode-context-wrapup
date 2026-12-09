@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { beginCycle, clearBudget, createState, defaultStages, defaultThreshold, migrateState, reduce, setWindow, shouldClear, THRESHOLD, trackPending, windowOf } from "../src/logic.js"
+import { beginCycle, clampStages, clearBudget, createState, defaultStages, defaultThreshold, migrateState, reduce, setWindow, shouldClear, THRESHOLD, trackPending, windowOf } from "../src/logic.js"
 
 const LIMIT = 200_000 // defaultThreshold(200k) is exactly THRESHOLD
 
@@ -320,9 +320,9 @@ test("the recent suffix stays scaled to the window", () => {
   assert.equal(clearBudget(64_000, { keepRecentTokens: 10_000 }).keepRecentChars, 12_800)
 })
 
-test("an explicit zero keeps the size gate off", () => {
+test("an explicit zero keeps only the absolute floor off", () => {
   assert.deepEqual(clearBudget(1_000_000, { clearAtLeast: 0, clearShare: 0.1, used: 550_000 }), {
-    clearAtLeast: 0,
+    clearAtLeast: 220_000,
     keepRecentChars: 0,
   })
 })
@@ -469,4 +469,19 @@ test("a cold clear skips the share gate", () => {
     ).clearAtLeast,
     0,
   )
+})
+
+test("a configured stage above the derived threshold is clamped at runtime", () => {
+  assert.deepEqual(clampStages([0.65], 0.56), [0.56])
+  assert.deepEqual(clampStages([0.3, 0.65], 0.56), [0.3, 0.56])
+})
+
+test("clearAtLeast 0 keeps the share gate", () => {
+  const budget = clearBudget(200_000, { used: 110_000, clearAtLeast: 0, clearShare: 0.1 })
+  assert.equal(budget.clearAtLeast, 44_000)
+})
+
+test("clearShare 0 disables the share gate", () => {
+  const budget = clearBudget(200_000, { used: 110_000, clearAtLeast: 0, clearShare: 0 })
+  assert.equal(budget.clearAtLeast, 0)
 })

@@ -33,10 +33,10 @@ function eventQueue() {
   }
 }
 
-function ctxFor(dataDir, events) {
+function ctxFor(dataDir, events, { options = {}, limit = { input: 200_000, context: 200_000 } } = {}) {
   let hook
   const ctx = {
-    options: { dataDir, stats: false, debug: false },
+    options: { dataDir, stats: false, debug: false, ...options },
     app: { version: "test" },
     session: {
       get: async () => ({ parentID: null, model: { providerID: "p", id: "m" } }),
@@ -48,7 +48,7 @@ function ctxFor(dataDir, events) {
     },
     model: {
       list: async () => [
-        { providerID: "p", id: "m", limit: { input: 200_000, context: 200_000 } },
+        { providerID: "p", id: "m", limit },
       ],
     },
     event: { subscribe: events.subscribe },
@@ -375,5 +375,52 @@ test("a batch below the context share keeps the stage for a later request", asyn
   assert.equal(dispatch.cleared, 0)
   assert.equal(dispatch.clearShare, 0.1)
   assert.equal(dispatch.clearStage, 0)
+  dispose()
+})
+
+test("a configured stage above the window's handoff point is clamped, not skipped", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "context-wrapup-"))
+  const sessionID = "ses_clamp"
+  await mkdir(join(dataDir, "sessions"), { recursive: true })
+  await writeFile(
+    join(dataDir, "sessions", `${sessionID}.json`),
+    JSON.stringify({
+      phase: "idle",
+      step: 1,
+      root: true,
+      limit: 64_000,
+      used: 36_000,
+      cycle: 0,
+      clearStage: 0,
+      updatedAt: Date.now(),
+    }),
+  )
+
+  const events = eventQueue()
+  const { ctx, hook } = ctxFor(dataDir, events, {
+    options: { clearStages: [0.65] },
+    limit: { input: 64_000, context: 64_000 },
+  })
+  const dispose = await plugin.setup(ctx)
+  const contextHook = hook()
+
+  const messages = [
+    {
+      role: "assistant",
+      parts: [toolPart("a", 30_000), toolPart("b", 30_000), toolPart("c", 30_000)],
+    },
+  ]
+  contextHook({ sessionID, messages })
+
+  // 36k of 64k is 56.25%; the derived handoff point is 0.5625, below the
+  // configured 0.65. Without the runtime clamp the stage would never fire.
+  const cleared = messages[0].parts.filter((part) =>
+    part.state.output.startsWith(CLEAR_MARK),
+  )
+  assert.ok(cleared.length > 0)
+  const saved = JSON.parse(
+    await readFile(join(dataDir, "sessions", `${sessionID}.json`), "utf8"),
+  )
+  assert.equal(saved.clearStage, 1)
   dispose()
 })
