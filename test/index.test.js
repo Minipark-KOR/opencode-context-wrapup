@@ -129,6 +129,50 @@ test("the context hook clears the first stage and advances it", async () => {
   dispose()
 })
 
+test("a cold first stage clears a batch below the 5% floor", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "context-wrapup-"))
+  const sessionID = "ses_cold"
+  await mkdir(join(dataDir, "sessions"), { recursive: true })
+  await writeFile(
+    join(dataDir, "sessions", `${sessionID}.json`),
+    JSON.stringify({
+      phase: "idle",
+      step: 1,
+      root: true,
+      limit: 200_000,
+      used: 100_000,
+      cycle: 0,
+      clearStage: 0,
+      updatedAt: Date.now() - 40 * 60_000,
+    }),
+  )
+
+  const events = eventQueue()
+  const { ctx, hook } = ctxFor(dataDir, events)
+  const dispose = await plugin.setup(ctx)
+  const contextHook = hook()
+
+  const messages = [
+    {
+      role: "assistant",
+      parts: ["a", "b", "c", "d", "e"].map((id) => toolPart(id, 10_000)),
+    },
+  ]
+  contextHook({ sessionID, messages })
+
+  // 20k eligible characters sit below the 40k floor; a cold request already
+  // pays a full read, so the first stage clears them instead of waiting.
+  const cleared = messages[0].parts.filter((part) =>
+    part.state.output.startsWith(CLEAR_MARK),
+  )
+  assert.equal(cleared.length, 2)
+  const saved = JSON.parse(
+    await readFile(join(dataDir, "sessions", `${sessionID}.json`), "utf8"),
+  )
+  assert.equal(saved.clearStage, 1)
+  dispose()
+})
+
 test("the nudge fires once and closes the clear stages", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "context-wrapup-"))
   const sessionID = "ses_nudge"
