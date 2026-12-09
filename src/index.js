@@ -265,9 +265,8 @@ export default {
       let burstRequests = 0
       let stage = -1
       if (config.toolClearing && s.root && !s.compacting) {
-        // Stages are one-way within a cycle: the first at `clearStages[0]`, the
-        // second at 60%. A batch smaller than the stage floor keeps its stage and
-        // retries on the next request; a moved batch advances the stage so the
+        // One point per cycle. A batch smaller than the context share keeps the
+        // stage and retries on a later request; a moved batch advances it so the
         // same threshold does not clear again at the lower post-clear ratio.
         const high = s.threshold ?? defaultThreshold(s.limit)
         const stages = config.clearStages ?? defaultStages(s.limit).map((item) => Math.min(item, high))
@@ -280,8 +279,10 @@ export default {
             {
               clearAtLeast: config.clearAtLeast,
               keepRecentTokens: config.keepRecentTokens,
+              clearShare: config.clearShare,
+              used: s.used,
             },
-            { stage, cold },
+            { cold },
           )
           const result = clearToolOutputs(draft, {
             keepRecent: config.keepRecent,
@@ -316,7 +317,7 @@ export default {
 
       if (stale.neutralized || cleared || pendingChars || stage >= 0) {
         const age = Number(pendingAgeMinutes.toFixed(1))
-        stats({ kind: "dispatch", sessionID, cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, cold, idleMinutes: idleMinutes === null ? null : Number(idleMinutes.toFixed(1)), neutralized: stale.neutralized, stage: stage >= 0 ? stage : null, clearStage: s.clearStage, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests })
+        stats({ kind: "dispatch", sessionID, cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, cold, idleMinutes: idleMinutes === null ? null : Number(idleMinutes.toFixed(1)), neutralized: stale.neutralized, stage: stage >= 0 ? stage : null, clearStage: s.clearStage, cleared, savedChars, pendingChars, clearShare: config.clearShare, pendingAgeMinutes: age, burstRequests })
         // Pair this request with the step it produces, so the next
         // `dispatchResult` line shows what the move actually cost in input
         // tokens. Analysis only; it never feeds back into the decision.
@@ -381,6 +382,24 @@ export default {
               stats({ kind: "compaction", source: "event", sessionID, type, cycle: s.cycle, usedBefore: before, limit: s.limit })
             }
             if (type === "step.ended") {
+              // A step that ends while compaction is in flight is the summary
+              // call. Record its usage once per cycle: nothing else measured what
+              // compaction costs on this provider.
+              if (s.compacting && s.compactionUsageCycle !== s.cycle) {
+                s.compactionUsageCycle = s.cycle
+                const t = event.data?.tokens || {}
+                stats({
+                  kind: "compactionUsage",
+                  sessionID,
+                  cycle: s.cycle,
+                  used,
+                  input: t.input ?? 0,
+                  cacheRead: t.cacheRead ?? 0,
+                  cacheWrite: t.cacheWrite ?? 0,
+                  output: t.output ?? 0,
+                  reasoning: t.reasoning ?? 0,
+                })
+              }
               const sent = awaiting.get(sessionID)
               // Only a step that began after the dispatch carries the moved
               // boundary; the one that ends immediately after the hook was

@@ -89,7 +89,7 @@ test("setup migrates an old clearing state to clearStage", async () => {
   assert.equal(typeof hook(), "function")
 })
 
-test("the context hook clears the first stage and advances it", async () => {
+test("the context hook clears at the single point and advances it", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "context-wrapup-"))
   const sessionID = "ses_clear"
   const events = eventQueue()
@@ -101,7 +101,7 @@ test("the context hook clears the first stage and advances it", async () => {
   await tick()
   events.push({
     type: "session.step.ended",
-    data: { sessionID, tokens: { input: 62_000 }, finish: "stop" },
+    data: { sessionID, tokens: { input: 120_000 }, finish: "stop" },
   })
   await tick()
 
@@ -109,10 +109,9 @@ test("the context hook clears the first stage and advances it", async () => {
     {
       role: "assistant",
       parts: [
-        toolPart("a", 20_000),
-        toolPart("b", 20_000),
-        toolPart("c", 20_000),
-        toolPart("d", 20_000),
+        toolPart("a", 30_000),
+        toolPart("b", 30_000),
+        toolPart("c", 30_000),
       ],
     },
   ]
@@ -129,7 +128,7 @@ test("the context hook clears the first stage and advances it", async () => {
   dispose()
 })
 
-test("a cold first stage clears a batch below the 5% floor", async () => {
+test("a cold request clears a batch below the share gate", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "context-wrapup-"))
   const sessionID = "ses_cold"
   await mkdir(join(dataDir, "sessions"), { recursive: true })
@@ -160,8 +159,8 @@ test("a cold first stage clears a batch below the 5% floor", async () => {
   ]
   contextHook({ sessionID, messages })
 
-  // 20k eligible characters sit below the 40k floor; a cold request already
-  // pays a full read, so the first stage clears them instead of waiting.
+  // 20k eligible characters sit below the 40k share gate; a cold request
+  // already pays a full read, so it clears them instead of waiting.
   const cleared = messages[0].parts.filter((part) =>
     part.state.output.startsWith(CLEAR_MARK),
   )
@@ -186,14 +185,14 @@ test("a dispatch result records the cold flag of the request it follows", async 
   await tick()
   events.push({
     type: "session.step.ended",
-    data: { sessionID, tokens: { input: 62_000 }, finish: "stop" },
+    data: { sessionID, tokens: { input: 120_000 }, finish: "stop" },
   })
   await tick()
 
   const messages = [
     {
       role: "assistant",
-      parts: ["a", "b", "c", "d"].map((id) => toolPart(id, 20_000)),
+      parts: ["a", "b", "c", "d"].map((id) => toolPart(id, 30_000)),
     },
   ]
   contextHook({ sessionID, messages })
@@ -296,5 +295,85 @@ test("the context hook does not clear while compaction is running", async () => 
     part.state.output.startsWith(CLEAR_MARK),
   )
   assert.equal(cleared.length, 0)
+  dispose()
+})
+
+test("a step that ends during compaction records its usage once", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "context-wrapup-"))
+  const sessionID = "ses_compaction_usage"
+  const events = eventQueue()
+  const { ctx } = ctxFor(dataDir, events)
+  ctx.options.stats = true
+  const dispose = await plugin.setup(ctx)
+
+  events.push({ type: "session.compaction.started", data: { sessionID } })
+  await tick()
+  events.push({
+    type: "session.step.ended",
+    data: {
+      sessionID,
+      tokens: { input: 30_000, cacheRead: 300_000, output: 1_200, reasoning: 100 },
+    },
+  })
+  await tick()
+  events.push({
+    type: "session.step.ended",
+    data: { sessionID, tokens: { input: 1, cacheRead: 1, output: 1 } },
+  })
+  await tick()
+  events.push({ type: "session.compaction.ended", data: { sessionID } })
+  await tick()
+
+  const lines = (await readFile(join(dataDir, "stats.jsonl"), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line))
+  const usage = lines.filter((line) => line.kind === "compactionUsage")
+  assert.equal(usage.length, 1)
+  assert.equal(usage[0].input, 30_000)
+  assert.equal(usage[0].cacheRead, 300_000)
+  dispose()
+})
+
+test("a batch below the context share keeps the stage for a later request", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "context-wrapup-"))
+  const sessionID = "ses_small_batch"
+  const events = eventQueue()
+  const { ctx, hook } = ctxFor(dataDir, events)
+  ctx.options.stats = true
+  const dispose = await plugin.setup(ctx)
+  const contextHook = hook()
+
+  events.push({ type: "session.step.started", data: { sessionID } })
+  await tick()
+  events.push({
+    type: "session.step.ended",
+    data: { sessionID, tokens: { input: 120_000 }, finish: "stop" },
+  })
+  await tick()
+
+  const messages = [
+    {
+      role: "assistant",
+      parts: [
+        toolPart("a", 20_000),
+        toolPart("b", 20_000),
+        toolPart("c", 20_000),
+        toolPart("d", 20_000),
+      ],
+    },
+  ]
+  contextHook({ sessionID, messages })
+  await tick()
+
+  const lines = (await readFile(join(dataDir, "stats.jsonl"), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line))
+  const dispatch = lines.find((line) => line.kind === "dispatch")
+  assert.ok(dispatch)
+  assert.equal(dispatch.cleared, 0)
+  assert.equal(dispatch.clearShare, 0.1)
+  assert.equal(dispatch.clearStage, 0)
   dispose()
 })

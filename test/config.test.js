@@ -66,3 +66,10 @@ test("handoff hint reads an option and the environment", () => {
   assert.equal(resolveConfig({ handoffHint: "custom" }, {}).handoffHint, "custom")
   assert.equal(resolveConfig({}, { CONTEXT_WRAPUP_HANDOFF_HINT: "env" }).handoffHint, "env")
 })
+
+test("the clear share defaults to a tenth of the live context", () => {
+  assert.equal(resolveConfig({}, {}).clearShare, 0.1)
+  assert.equal(resolveConfig({ clearShare: 0.2 }, {}).clearShare, 0.2)
+  assert.equal(resolveConfig({}, { CONTEXT_WRAPUP_CLEAR_SHARE: "0.25" }).clearShare, 0.25)
+  assert.equal(resolveConfig({ clearShare: 5 }, {}).clearShare, 1)
+})

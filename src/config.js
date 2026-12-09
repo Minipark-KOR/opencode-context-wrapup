@@ -4,10 +4,9 @@ import { join } from "node:path"
 export const DEFAULTS = Object.freeze({
   threshold: 0.7,
   minRemaining: 12_000,
-  // Two clear passes per cycle by default. The stages depend on the window
-  // (logic.defaultStages): 30%/60% fits a small window, 45%/60% fits a large
-  // one, where a 30% clear pays a long suffix re-read too early.
-  clearStages: [0.3, 0.6],
+  // Fallback when a configured stage list is empty or invalid. The live default
+  // comes from logic.defaultStages: one move at 55%.
+  clearStages: [0.55],
   // Legacy single-stage override (CONTEXT_WRAPUP_CLEAR_AT). Kept so an old
   // config or experiment does not silently become two passes.
   clearAt: 0.6,
@@ -31,6 +30,9 @@ export const DEFAULTS = Object.freeze({
   // request; splitting the output into smaller batches reclaims earlier, while
   // a larger batch re-reads less often. 30k suits a 200k window.
   clearAtLeast: 30_000,
+  // A warm move must clear at least this share of the live context, so a small
+  // batch never pays the cache invalidation. 0 disables the share gate.
+  clearShare: 0.1,
   minChars: 2_000,
   toolClearing: true,
   nudges: true,
@@ -52,6 +54,7 @@ const ENV_KEYS = {
   keepRecent: "CONTEXT_WRAPUP_KEEP_RECENT",
   keepRecentTokens: "CONTEXT_WRAPUP_KEEP_RECENT_TOKENS",
   clearAtLeast: "CONTEXT_WRAPUP_CLEAR_AT_LEAST",
+  clearShare: "CONTEXT_WRAPUP_CLEAR_SHARE",
   minChars: "CONTEXT_WRAPUP_MIN_CHARS",
   toolClearing: "CONTEXT_WRAPUP_TOOL_CLEARING",
   nudges: "CONTEXT_WRAPUP_NUDGES",
@@ -132,6 +135,7 @@ export function resolveConfig(raw = {}, env = process.env) {
     keepRecent: Math.max(0, Math.floor(number(source("keepRecent"), DEFAULTS.keepRecent))),
     keepRecentTokens: Math.max(0, Math.floor(number(source("keepRecentTokens"), DEFAULTS.keepRecentTokens))),
     clearAtLeast: Math.max(0, Math.floor(number(source("clearAtLeast"), DEFAULTS.clearAtLeast))),
+    clearShare: clamp(number(source("clearShare"), DEFAULTS.clearShare), 0, 1),
     minChars: Math.max(0, Math.floor(number(source("minChars"), DEFAULTS.minChars))),
     toolClearing: bool(source("toolClearing"), DEFAULTS.toolClearing),
     nudges: bool(source("nudges"), DEFAULTS.nudges),

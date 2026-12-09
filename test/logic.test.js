@@ -315,75 +315,23 @@ test("a window change resets the clear stage but keeps the watermark", () => {
   assert.equal(s.clearStage, 1) // an unchanged window keeps the stage
 })
 
-test("clear budget scales the second stage with the window", () => {
-  assert.deepEqual(
-    clearBudget(1_000_000, { clearAtLeast: 30_000, keepRecentTokens: 10_000 }, { stage: 1 }),
-    {
-      clearAtLeast: 80_000,
-      keepRecentChars: 40_000,
-    },
-  )
-  assert.deepEqual(
-    clearBudget(200_000, { clearAtLeast: 30_000, keepRecentTokens: 10_000 }, { stage: 1 }),
-    {
-      clearAtLeast: 30_000,
-      keepRecentChars: 40_000,
-    },
-  )
+test("the recent suffix stays scaled to the window", () => {
+  assert.equal(clearBudget(1_000_000, { keepRecentTokens: 10_000 }).keepRecentChars, 40_000)
+  assert.equal(clearBudget(64_000, { keepRecentTokens: 10_000 }).keepRecentChars, 12_800)
 })
 
-test("clear budget lowers the recent suffix on a small window", () => {
-  assert.deepEqual(
-    clearBudget(64_000, { clearAtLeast: 30_000, keepRecentTokens: 10_000 }, { stage: 1 }),
-    {
-      clearAtLeast: 30_000,
-      keepRecentChars: 12_800,
-    },
-  )
+test("an explicit zero keeps the size gate off", () => {
+  assert.deepEqual(clearBudget(1_000_000, { clearAtLeast: 0, clearShare: 0.1, used: 550_000 }), {
+    clearAtLeast: 0,
+    keepRecentChars: 0,
+  })
 })
 
-test("clear budget keeps an explicit zero as no size gate", () => {
-  assert.deepEqual(
-    clearBudget(1_000_000, { clearAtLeast: 0, keepRecentTokens: 0 }, { stage: 1 }),
-    {
-      clearAtLeast: 0,
-      keepRecentChars: 0,
-    },
-  )
-})
-
-test("the first stage waits for 5% of the window", () => {
+test("an unknown context falls back to the absolute floor", () => {
   assert.equal(
-    clearBudget(1_000_000, { clearAtLeast: 30_000, keepRecentTokens: 10_000 }, { stage: 0 })
-      .clearAtLeast,
-    200_000,
+    clearBudget(1_000_000, { clearAtLeast: 30_000, clearShare: 0.1, used: 0 }).clearAtLeast,
+    30_000,
   )
-  assert.equal(
-    clearBudget(200_000, { clearAtLeast: 30_000, keepRecentTokens: 10_000 }, { stage: 0 })
-      .clearAtLeast,
-    40_000,
-  )
-})
-
-test("a cold first stage bypasses the batch floor", () => {
-  assert.equal(
-    clearBudget(
-      1_000_000,
-      { clearAtLeast: 30_000, keepRecentTokens: 10_000 },
-      { stage: 0, cold: true },
-    ).clearAtLeast,
-    0,
-  )
-})
-
-test("the first stage starts at 45% on a large window", () => {
-  assert.deepEqual(defaultStages(1_000_000), [0.45, 0.6])
-  assert.deepEqual(defaultStages(200_001), [0.45, 0.6])
-})
-
-test("the first stage stays at 30% on a small window", () => {
-  assert.deepEqual(defaultStages(200_000), [0.3, 0.6])
-  assert.deepEqual(defaultStages(64_000), [0.3, 0.6])
 })
 
 test("an old clearing latch migrates to the 60% stage", () => {
@@ -478,4 +426,47 @@ test("a step during compaction does not arm a nudge", () => {
   event(s, "compaction.ended")
   assert.equal(s.compacting, false)
   assert.deepEqual(step(s, 180_000), ["steerSynthetic"])
+})
+
+test("the quality policy clears once at 55% on every window", () => {
+  assert.deepEqual(defaultStages(1_000_000), [0.55])
+  assert.deepEqual(defaultStages(200_000), [0.55])
+  assert.deepEqual(defaultStages(64_000), [0.55])
+})
+
+test("a warm clear waits for a share of the live context, not of the window", () => {
+  assert.equal(
+    clearBudget(1_000_000, {
+      used: 550_000,
+      clearAtLeast: 30_000,
+      keepRecentTokens: 10_000,
+      clearShare: 0.1,
+    }).clearAtLeast,
+    220_000,
+  )
+  assert.equal(
+    clearBudget(200_000, {
+      used: 110_000,
+      clearAtLeast: 30_000,
+      keepRecentTokens: 10_000,
+      clearShare: 0.1,
+    }).clearAtLeast,
+    44_000,
+  )
+})
+
+test("a cold clear skips the share gate", () => {
+  assert.equal(
+    clearBudget(
+      1_000_000,
+      {
+        used: 550_000,
+        clearAtLeast: 30_000,
+        keepRecentTokens: 10_000,
+        clearShare: 0.1,
+      },
+      { cold: true },
+    ).clearAtLeast,
+    0,
+  )
 })

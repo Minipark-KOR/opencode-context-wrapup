@@ -71,17 +71,13 @@ export function shouldArm(used, limit, threshold = THRESHOLD, minRemaining = MIN
   return limit - used <= minRemaining
 }
 
-// The first stage moves the cache boundary earlier than the second, so it
-// re-reads a longer suffix. Measured 2026-12-09 on a 1M window: a 30% clear
-// paid ~200k input tokens and needed ~100 warm requests to repay at the
-// provider's 2% cache-read price. A large window can afford to wait, so the
-// first stage starts later there; a small window keeps 30%, because 45% would
-// sit too close to the 60% stage.
-export const LARGE_WINDOW = 200_000
-
-export function defaultStages(window) {
-  const safe = Number.isFinite(window) && window > 0 ? window : 0
-  return safe > LARGE_WINDOW ? [0.45, 0.6] : [0.3, 0.6]
+// One clear per cycle, at 55% of the window. The old 30/45/60 stages were
+// chosen by token payback; measured 2026-12-09, a warm move costs a few cents
+// while stale tool output degrades focus (Anthropic: quality degrades as the
+// conversation grows). `clearBudget` gates the move on the live context, so the
+// point only has to be late enough that the stale tail is worth clearing.
+export function defaultStages(_window) {
+  return [0.55]
 }
 
 export function createState(config = {}) {
@@ -95,9 +91,10 @@ export function createState(config = {}) {
     // so a notice that survives into a newer cycle can be neutralised.
     cycle: 0,
     needRefresh: true,
-    // Stages completed in this cycle. Clearing starts at 30% and 60% of the
-    // window, once per stage. A boolean latch made the second stage impossible;
-    // keeping the count also makes a window switch resettable (setWindow).
+    // Clears completed in this cycle. The default is one move at 55%; a
+    // configured list can have more. A boolean latch made a second move
+    // impossible; keeping the count also makes a window switch resettable
+    // (setWindow).
     clearStage: 0,
     // True between compaction.started and compaction.ended. A step that ends
     // while compaction is in flight must not arm a handoff notice.
@@ -193,25 +190,22 @@ export function setWindow(state, limit) {
 }
 
 // [WHY] The 30k-character default was measured on a 200k window. On a 1M
-// window it is under 1% of the context, so the cache-invalidating rewrite buys
-// too little. Scale the batch with the window while keeping the configured
-// floor; on a small window shrink the verbatim suffix so it does not dominate
-// the batch. A configured 0 means "no size gate" and stays 0.
-//
-// The first stage waits for 5% of the window: it is the clear with the longest
-// suffix behind it, so a small batch there pays the re-read for little. A cold
-// request already pays a full read, so the first stage drops the floor instead
-// of delaying a clear that costs nothing extra.
+// A warm move invalidates the cached prefix back to the first cleared result,
+// so it has to remove enough of the live context to be worth that re-read. The
+// default share is 10% of the tokens the session currently carries; Anthropic's
+// documented example clears 5k of a 30k trigger (about 17%), and this
+// provider's cache read is 2%, five times cheaper than the 10% multiplier.
+// `clearAtLeast` stays as an absolute character floor, and a configured 0 means
+// "no size gate". A cold request already pays the full read, so it skips both.
 export function clearBudget(
   window,
-  { clearAtLeast = 0, keepRecentTokens = 0 } = {},
-  { stage = 0, cold = false } = {},
+  { clearAtLeast = 0, keepRecentTokens = 0, clearShare = 0, used = 0 } = {},
+  { cold = false } = {},
 ) {
   const safe = Number.isFinite(window) && window > 0 ? window : 0
-  const share = stage === 0 ? 0.05 : 0.02
-  const scaled = Math.round(safe * share) * 4
   const suffixTokens = keepRecentTokens > 0 ? Math.min(keepRecentTokens, Math.round(safe * 0.05)) : 0
-  const floor = cold && stage === 0 ? 0 : clearAtLeast > 0 ? Math.max(clearAtLeast, scaled) : 0
+  const shareFloor = used > 0 && clearShare > 0 ? Math.round(used * clearShare) * 4 : 0
+  const floor = cold || clearAtLeast === 0 ? 0 : Math.max(clearAtLeast, shareFloor)
   return {
     clearAtLeast: floor,
     keepRecentChars: suffixTokens * 4,

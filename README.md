@@ -9,10 +9,13 @@ sliding into auto-compaction unnoticed.
   fraction that actually armed it.
 - **Steers** the notice into the running turn when a tool call follows, and
   **queues** it at the turn boundary otherwise.
-- From **30%** (or **45%** on a window above 200k) and again at **60%** it
-  clears *old* tool output from the outgoing request (one batch per stage), so
-  the wrap-up notice is not the only thing standing between the session and
-  compaction.
+- At **55%** of the window it clears *old* tool output from the outgoing
+  request, once per cycle. A warm move rewrites the prompt and invalidates the
+  cached prefix, so it only runs when the stale batch is at least **10% of the
+  live context**; a cold request (the cache already expired) skips that gate and
+  fires five points early. Clearing is hygiene, not token payback: measured
+  2026-12-09, a warm move cost 3–5 cents, while stale tool output is what
+  degrades focus as the context grows.
 
 Why 70% and not 78%: measured live on a 200k window, auto-compaction fired at
 84% (168k). A 78% notice (156k) left 12k tokens, two to four minutes at the
@@ -24,6 +27,23 @@ cannot reclaim, so the notice is the only lever that acts there.
 
 Nothing is automatic: the plugin never writes a handoff and never ends a session.
 The user decides.
+
+### What a move costs
+
+A clear rewrites the prompt, so the next request pays for the suffix again. The
+bill depends on the provider's cache multipliers:
+
+| Provider | Cache read | Cache write | TTL |
+|---|---|---|---|
+| Anthropic ([docs](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)) | 0.1× (0.025–0.05× on the newest models) | 1.25× (5m), 2× (1h) | 5m / 1h |
+| OpenAI ([docs](https://platform.openai.com/docs/guides/prompt-caching)) | 0.1× (0.05× on some models) | 1.25× (30m), 2.5× (12h) | 30m / 12h |
+| Gemini 4 ([docs](https://ai.google.dev/gemini-api/docs/caching)) | 0.05× | none | up to 24h, best effort |
+| DeepSeek / this gateway ([docs](https://api-docs.deepseek.com/guides/kv_cache)) | 0.02× | none | hours to days |
+
+At 2% a warm move costs a few cents; at 10% it costs five times more, so raise
+`clearShare` there. Anthropic's own tool-result clearing recommends the same
+shape: clear at least enough tokens that the cache invalidation is worth it
+([context editing](https://platform.claude.com/docs/en/build-with-claude/context-editing)).
 
 ## Install
 
@@ -81,12 +101,13 @@ object form to pass options:
 |---|---|---|
 | `threshold` | derived | Share of the window that triggers the notice; omit to derive it from `compaction.buffer` (0.70 on 160k, 200k and 1M windows) |
 | `minRemaining` | `12000` | Also trigger when fewer tokens than this remain |
-| `clearStages` | window-based | Window shares at which old tool output is cleared, one batch per stage. `[0.3, 0.6]` up to a 200k window, `[0.45, 0.6]` above it |
+| `clearStages` | `[0.55]` | Window shares at which old tool output is cleared, one batch per step; the default is a single move at 55% |
+| `clearShare` | `0.1` | A warm move must clear at least this share of the live context; `0` disables the gate |
 | `clearAt` | — | Legacy single-stage override; when set, it replaces `clearStages` |
 | `coldIdleMinutes` | `30` | Idle minutes before a request counts as cold; 30 matches the measured Zen/DeepSeek cache lifetime, and Anthropic's 5-minute cache should set `5` |
 | `keepRecent` | `3` | Most newest tool results kept verbatim |
 | `keepRecentTokens` | `10000` | Size budget (estimated tokens, 4 chars each) for those newest results; the effective suffix is capped at 5% of the window |
-| `clearAtLeast` | `30000` | Floor for new characters that must become eligible before the clearing boundary moves; the effective budget scales to 5% of the window at the first stage and 2% at the second |
+| `clearAtLeast` | `30000` | Absolute floor of new characters that must become eligible before the clearing boundary moves; the live-context share above applies on top |
 | `minChars` | `2000` | Results shorter than this are never cleared |
 | `toolClearing` | `true` | Set `false` to keep full tool history |
 | `nudges` | `true` | Set `false` to disable the wrap-up notice |
@@ -97,13 +118,13 @@ object form to pass options:
 | `dataDir` | XDG data dir | Override the diagnostics directory |
 
 Environment shortcuts exist for experiments, e.g. `CONTEXT_WRAPUP_THRESHOLD`,
-`CONTEXT_WRAPUP_CLEAR_STAGES=0.3,0.6`, `CONTEXT_WRAPUP_DEBUG=1`,
-`CONTEXT_WRAPUP_LANGUAGE=ko`.
+`CONTEXT_WRAPUP_CLEAR_STAGES=0.55`, `CONTEXT_WRAPUP_CLEAR_SHARE=0.1`,
+`CONTEXT_WRAPUP_DEBUG=1`, `CONTEXT_WRAPUP_LANGUAGE=ko`.
 
 ## How it decides
 
 ```
-idle ──30%──> clear one batch ──60%──> clear one batch
+idle ──55%──> clear one batch (warm: ≥10% of the live context)
      ──threshold──┬─ finish = "tool-calls" ─> steer (inside this turn)
                   └─ finish = anything else ─> queue (right after this turn)
 
@@ -227,20 +248,20 @@ Completed tool results other than the newest `keepRecent` are replaced with a
 short note that keeps a restorable hint (the command, path or URL) so the model
 can re-run the tool. The edit is idempotent.
 
-Clearing has two stages per cycle: the first at `clearStages[0]` (30% up to a
-200k window, 45% above it), the second at `clearStages[1]` (60%). The first
-stage moves the cache boundary further back, so it re-reads a longer suffix;
-measured on a 1M window, a 30% clear paid ~200k input tokens and needed about a
-hundred warm requests to repay at a 2% cache-read price, so it waits for 5% of
-the window and starts later above 200k. A cold request already pays a full read,
-so the first stage drops that floor instead of waiting. Each stage moves at most
-one batch.
-A batch below `clearAtLeast` keeps its stage and retries; a moved batch advances
-the stage, so the same threshold cannot clear again at the lower post-clear
-ratio. After the last stage the plugin stays quiet until compaction. This
-replaces the old boolean latch, which cleared repeatedly after a model/window
-switch: a latch set on a 200k window survived into a 1M window and cleared at
-7-30%.
+Clearing runs once per cycle, at 55% of the window (`clearStages`). A warm move
+rewrites the prompt and invalidates the cached prefix, so it only runs when the
+stale batch would remove at least `clearShare` (10%) of the live context; a
+batch below the gate keeps its stage and retries on a later request, and a moved
+batch advances the stage so the same threshold cannot clear again at the
+post-clear ratio. A cold request already pays a full read, so it skips the gate
+and fires five points early. After the move the plugin stays quiet until
+compaction.
+
+Clearing is hygiene rather than token payback: at a 2% cache-read price a move
+costs a few cents, while stale tool output is what degrades focus as the
+conversation grows. The gate keeps a warm move from paying a cache invalidation
+for a batch too small to matter. (The old 30/45/60 stages were sized by token
+payback and cleared three times per cycle; they are gone.)
 
 The cleared set is also **stable between batches**. The first clear is a big
 jump; afterwards the plugin records the last cleared result (`clearedThrough`)

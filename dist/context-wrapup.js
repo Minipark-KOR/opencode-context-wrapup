@@ -40,10 +40,8 @@ function shouldArm(used, limit, threshold = THRESHOLD, minRemaining = MIN_REMAIN
   if (used >= limit * threshold) return true;
   return limit - used <= minRemaining;
 }
-var LARGE_WINDOW = 2e5;
-function defaultStages(window) {
-  const safe = Number.isFinite(window) && window > 0 ? window : 0;
-  return safe > LARGE_WINDOW ? [0.45, 0.6] : [0.3, 0.6];
+function defaultStages(_window) {
+  return [0.55];
 }
 function createState(config = {}) {
   return {
@@ -56,9 +54,10 @@ function createState(config = {}) {
     // so a notice that survives into a newer cycle can be neutralised.
     cycle: 0,
     needRefresh: true,
-    // Stages completed in this cycle. Clearing starts at 30% and 60% of the
-    // window, once per stage. A boolean latch made the second stage impossible;
-    // keeping the count also makes a window switch resettable (setWindow).
+    // Clears completed in this cycle. The default is one move at 55%; a
+    // configured list can have more. A boolean latch made a second move
+    // impossible; keeping the count also makes a window switch resettable
+    // (setWindow).
     clearStage: 0,
     // True between compaction.started and compaction.ended. A step that ends
     // while compaction is in flight must not arm a handoff notice.
@@ -128,12 +127,11 @@ function setWindow(state, limit) {
   state.limit = next;
   return state;
 }
-function clearBudget(window, { clearAtLeast = 0, keepRecentTokens = 0 } = {}, { stage = 0, cold = false } = {}) {
+function clearBudget(window, { clearAtLeast = 0, keepRecentTokens = 0, clearShare = 0, used = 0 } = {}, { cold = false } = {}) {
   const safe = Number.isFinite(window) && window > 0 ? window : 0;
-  const share = stage === 0 ? 0.05 : 0.02;
-  const scaled = Math.round(safe * share) * 4;
   const suffixTokens = keepRecentTokens > 0 ? Math.min(keepRecentTokens, Math.round(safe * 0.05)) : 0;
-  const floor = cold && stage === 0 ? 0 : clearAtLeast > 0 ? Math.max(clearAtLeast, scaled) : 0;
+  const shareFloor = used > 0 && clearShare > 0 ? Math.round(used * clearShare) * 4 : 0;
+  const floor = cold || clearAtLeast === 0 ? 0 : Math.max(clearAtLeast, shareFloor);
   return {
     clearAtLeast: floor,
     keepRecentChars: suffixTokens * 4
@@ -365,10 +363,9 @@ import { join } from "node:path";
 var DEFAULTS = Object.freeze({
   threshold: 0.7,
   minRemaining: 12e3,
-  // Two clear passes per cycle by default. The stages depend on the window
-  // (logic.defaultStages): 30%/60% fits a small window, 45%/60% fits a large
-  // one, where a 30% clear pays a long suffix re-read too early.
-  clearStages: [0.3, 0.6],
+  // Fallback when a configured stage list is empty or invalid. The live default
+  // comes from logic.defaultStages: one move at 55%.
+  clearStages: [0.55],
   // Legacy single-stage override (CONTEXT_WRAPUP_CLEAR_AT). Kept so an old
   // config or experiment does not silently become two passes.
   clearAt: 0.6,
@@ -392,6 +389,9 @@ var DEFAULTS = Object.freeze({
   // request; splitting the output into smaller batches reclaims earlier, while
   // a larger batch re-reads less often. 30k suits a 200k window.
   clearAtLeast: 3e4,
+  // A warm move must clear at least this share of the live context, so a small
+  // batch never pays the cache invalidation. 0 disables the share gate.
+  clearShare: 0.1,
   minChars: 2e3,
   toolClearing: true,
   nudges: true,
@@ -411,6 +411,7 @@ var ENV_KEYS = {
   keepRecent: "CONTEXT_WRAPUP_KEEP_RECENT",
   keepRecentTokens: "CONTEXT_WRAPUP_KEEP_RECENT_TOKENS",
   clearAtLeast: "CONTEXT_WRAPUP_CLEAR_AT_LEAST",
+  clearShare: "CONTEXT_WRAPUP_CLEAR_SHARE",
   minChars: "CONTEXT_WRAPUP_MIN_CHARS",
   toolClearing: "CONTEXT_WRAPUP_TOOL_CLEARING",
   nudges: "CONTEXT_WRAPUP_NUDGES",
@@ -461,6 +462,7 @@ function resolveConfig(raw = {}, env = process.env) {
     keepRecent: Math.max(0, Math.floor(number(source("keepRecent"), DEFAULTS.keepRecent))),
     keepRecentTokens: Math.max(0, Math.floor(number(source("keepRecentTokens"), DEFAULTS.keepRecentTokens))),
     clearAtLeast: Math.max(0, Math.floor(number(source("clearAtLeast"), DEFAULTS.clearAtLeast))),
+    clearShare: clamp(number(source("clearShare"), DEFAULTS.clearShare), 0, 1),
     minChars: Math.max(0, Math.floor(number(source("minChars"), DEFAULTS.minChars))),
     toolClearing: bool(source("toolClearing"), DEFAULTS.toolClearing),
     nudges: bool(source("nudges"), DEFAULTS.nudges),
@@ -816,9 +818,11 @@ var index_default = {
             s.limit,
             {
               clearAtLeast: config.clearAtLeast,
-              keepRecentTokens: config.keepRecentTokens
+              keepRecentTokens: config.keepRecentTokens,
+              clearShare: config.clearShare,
+              used: s.used
             },
-            { stage, cold }
+            { cold }
           );
           const result = clearToolOutputs(draft, {
             keepRecent: config.keepRecent,
@@ -846,7 +850,7 @@ var index_default = {
       }
       if (stale.neutralized || cleared || pendingChars || stage >= 0) {
         const age = Number(pendingAgeMinutes.toFixed(1));
-        stats({ kind: "dispatch", sessionID, cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, cold, idleMinutes: idleMinutes === null ? null : Number(idleMinutes.toFixed(1)), neutralized: stale.neutralized, stage: stage >= 0 ? stage : null, clearStage: s.clearStage, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests });
+        stats({ kind: "dispatch", sessionID, cycle: s.cycle, used: s.used, limit: s.limit, ratio: s.limit ? Number((s.used / s.limit).toFixed(3)) : null, cold, idleMinutes: idleMinutes === null ? null : Number(idleMinutes.toFixed(1)), neutralized: stale.neutralized, stage: stage >= 0 ? stage : null, clearStage: s.clearStage, cleared, savedChars, pendingChars, clearShare: config.clearShare, pendingAgeMinutes: age, burstRequests });
         awaiting.set(sessionID, { cycle: s.cycle, used: s.used, cleared, savedChars, pendingChars, pendingAgeMinutes: age, burstRequests, stage: stage >= 0 ? stage : null, clearStage: s.clearStage, cold, idleMinutes: idleMinutes === null ? null : Number(idleMinutes.toFixed(1)), at: Date.now() });
         debug(`dispatch ${sessionID} cycle=${s.cycle} cold=${cold} idle=${idleMinutes === null ? "-" : idleMinutes.toFixed(1)}m stale=${stale.neutralized} stage=${stage} clearStage=${s.clearStage} cleared=${cleared} saved=${savedChars} pending=${pendingChars} pendingAge=${age}m burst=${burstRequests}`);
       }
@@ -889,6 +893,21 @@ var index_default = {
               stats({ kind: "compaction", source: "event", sessionID, type, cycle: s.cycle, usedBefore: before, limit: s.limit });
             }
             if (type === "step.ended") {
+              if (s.compacting && s.compactionUsageCycle !== s.cycle) {
+                s.compactionUsageCycle = s.cycle;
+                const t = event.data?.tokens || {};
+                stats({
+                  kind: "compactionUsage",
+                  sessionID,
+                  cycle: s.cycle,
+                  used,
+                  input: t.input ?? 0,
+                  cacheRead: t.cacheRead ?? 0,
+                  cacheWrite: t.cacheWrite ?? 0,
+                  output: t.output ?? 0,
+                  reasoning: t.reasoning ?? 0
+                });
+              }
               const sent = awaiting.get(sessionID);
               if (sent && (startedAt.get(sessionID) || 0) > sent.at) {
                 awaiting.delete(sessionID);
