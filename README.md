@@ -9,13 +9,14 @@ sliding into auto-compaction unnoticed.
   fraction that actually armed it.
 - **Steers** the notice into the running turn when a tool call follows, and
   **queues** it at the turn boundary otherwise.
-- At **55%** of the window it clears *old* tool output from the outgoing
-  request, once per cycle. A warm move rewrites the prompt and invalidates the
-  cached prefix, so it only runs when the stale batch is at least **10% of the
-  live context**; a cold request (the cache already expired) skips that gate and
-  fires five points early. Clearing is hygiene, not token payback: measured
-  2026-12-09, a warm move cost 3–5 cents, while stale tool output is what
-  degrades focus as the context grows.
+- At **55%** of the window it moves the clearing boundary once per cycle: old
+  tool output is replaced in the outgoing request, and the cleared prefix is
+  re-applied on every later request so it cannot reappear. A warm move rewrites
+  the prompt and invalidates the cached prefix, so it only moves when the stale
+  batch is at least **10% of the live context**; a cold request (the cache
+  already expired) skips that gate and fires five points early. Clearing is
+  hygiene, not token payback: measured 2026-12-09, a warm move cost 3–5 cents,
+  while stale tool output is what degrades focus as the context grows.
 
 Why 70% and not 78%: measured live on a 200k window, auto-compaction fired at
 84% (168k). A 78% notice (156k) left 12k tokens, two to four minutes at the
@@ -54,7 +55,7 @@ opencode plugin add github:Minipark-KOR/opencode-context-wrapup
 Or drop the directory into `~/.config/opencode/plugins/`. If you already have a
 local copy, remove it first — two plugins with the same id will conflict.
 
-Requires OpenCode **v2.x** (tested with 2.4.3). The plugin imports only `node:*`
+Requires OpenCode **v2.x** (tested with 2.4.2–2.4.5). The plugin imports only `node:*`
 builtins, so it also runs where packages cannot be installed.
 
 ### Root-owned servers
@@ -88,7 +89,7 @@ object form to pass options:
       "package": "opencode-context-wrapup",
       "options": {
         "threshold": 0.7,
-        "clearStages": [0.3, 0.6],
+        "clearStages": [0.55],
         "keepRecent": 3,
         "language": "en"
       }
@@ -101,13 +102,13 @@ object form to pass options:
 |---|---|---|
 | `threshold` | derived | Share of the window that triggers the notice; omit to derive it from `compaction.buffer` (0.70 on 160k, 200k and 1M windows) |
 | `minRemaining` | `12000` | Also trigger when fewer tokens than this remain |
-| `clearStages` | `[0.55]` | Window shares at which old tool output is cleared, one batch per step; the default is a single move at 55% |
-| `clearShare` | `0.1` | A warm move must clear at least this share of the live context; `0` disables the gate |
+| `clearStages` | `[0.55]` | Window shares at which the clearing boundary may move, one batch per step; the default is a single move at 55% |
+| `clearShare` | `0.1` | A warm move must clear at least this share of the live context; `0` disables the gate. It bounds the cache loss; it does not guarantee payback |
 | `clearAt` | — | Legacy single-stage override; when set, it replaces `clearStages` |
 | `coldIdleMinutes` | `30` | Idle minutes before a request counts as cold; 30 matches the measured Zen/DeepSeek cache lifetime, and Anthropic's 5-minute cache should set `5` |
 | `keepRecent` | `3` | Most newest tool results kept verbatim |
 | `keepRecentTokens` | `10000` | Size budget (estimated tokens, 4 chars each) for those newest results; the effective suffix is capped at 5% of the window |
-| `clearAtLeast` | `30000` | Absolute floor of new characters that must become eligible before the clearing boundary moves; the live-context share above applies on top |
+| `clearAtLeast` | `30000` | Absolute floor of new characters that must become eligible before the clearing boundary moves; the live-context share above applies on top. `0` drops only this floor, not the share |
 | `minChars` | `2000` | Results shorter than this are never cleared |
 | `toolClearing` | `true` | Set `false` to keep full tool history |
 | `nudges` | `true` | Set `false` to disable the wrap-up notice |
@@ -124,11 +125,11 @@ Environment shortcuts exist for experiments, e.g. `CONTEXT_WRAPUP_THRESHOLD`,
 ## How it decides
 
 ```
-idle ──55%──> clear one batch (warm: ≥10% of the live context)
+idle ──55%──> move the boundary once (warm: ≥10% of the live context)
      ──threshold──┬─ finish = "tool-calls" ─> steer (inside this turn)
                   └─ finish = anything else ─> queue (right after this turn)
 
-(one per cycle) ──> done: silent until compaction
+(one move per cycle) ──> done: boundary closed until compaction
 done ──compaction──> idle: arm again at the next threshold
 ```
 
@@ -186,6 +187,12 @@ Per-session state (`phase`, `cycle`, `used`, `limit`, `clearStage`, `armedAt`,
 event and every compaction observation. A reload therefore keeps the cycle, the
 window reading, and the clear stage instead of starting blind; if the file is
 missing or corrupt, the plugin starts a fresh, safe cycle.
+
+A snapshot from v0.12.x has a boolean `clearing` latch and no `clearStage`. It
+is migrated by ratio: a latch at or above 60% becomes stage 2, one below it
+stage 1, and a watermark past 30% without a latch stage 1. With the current
+single-stage default, stage 2 is already past the end, so that cycle waits for
+compaction instead of clearing again.
 
 ## Context measurement
 
@@ -248,14 +255,16 @@ Completed tool results other than the newest `keepRecent` are replaced with a
 short note that keeps a restorable hint (the command, path or URL) so the model
 can re-run the tool. The edit is idempotent.
 
-Clearing runs once per cycle, at 55% of the window (`clearStages`). A warm move
-rewrites the prompt and invalidates the cached prefix, so it only runs when the
-stale batch would remove at least `clearShare` (10%) of the live context; a
-batch below the gate keeps its stage and retries on a later request, and a moved
-batch advances the stage so the same threshold cannot clear again at the
-post-clear ratio. A cold request already pays a full read, so it skips the gate
-and fires five points early. After the move the plugin stays quiet until
-compaction.
+The boundary moves once per cycle, at 55% of the window (`clearStages`). A warm
+move rewrites the prompt and invalidates the cached prefix, so it only moves
+when the stale batch would remove at least `clearShare` (10%) of the live
+context; a batch below the gate keeps its stage and retries on a later request,
+and a moved batch advances the stage so the same threshold cannot clear again at
+the post-clear ratio. A cold request already pays a full read, so it skips the
+gate and fires five points early. After the move the plugin does not move the
+boundary again until compaction, but it re-applies the cleared prefix on every
+request: the draft is rebuilt from stored history, so skipping that pass would
+bring the output back on the next request.
 
 Clearing is hygiene rather than token payback: at a 2% cache-read price a move
 costs a few cents, while stale tool output is what degrades focus as the
@@ -279,7 +288,10 @@ first request instead of at `clearStages[0]`.
 A move pays the suffix after the first cleared result at full input and saves
 the batch at the provider's cache-read price on every later request. The
 balance is the suffix-to-batch ratio, not the batch size alone: at the measured
-2% read price, a move repays after `suffix / (0.02 * batch)` requests. On a 1M
+2% read price, a move repays after `suffix / (0.02 * batch)` requests.
+`clearShare` bounds that: with a 10% share the suffix is at most the live
+context, so a move repays within `1 / (0.02 * 0.1) = 500` warm requests. The
+gate caps the loss; it does not make the move cheap. On a 1M
 window a 30% clear of 60-100k tokens re-read ~200k input tokens, so it needed
 99-170 warm requests; both observed clears were the session's last request.
 Clearing pays when the request is already cold (the full read happens anyway)
@@ -292,14 +304,16 @@ every move. The newest result is always kept even if it alone exceeds the
 budget — clearing what the model just received would be worse than the extra
 suffix.
 
-That is why the first stage waits for 5% of the window and why a cold request
+That is why the suffix is capped at 5% of the window and why a cold request
 drops the floor instead of waiting: a small first batch pays the whole suffix
-for little, and a cold request pays that suffix anyway. On a 200k window the
-floor is 10k tokens; above it the first stage starts at 45% instead of 30%.
+for little, and a cold request pays that suffix anyway. The stage itself is
+55% on every window; a configured stage above the window's derived handoff
+point is clamped at runtime, so it cannot sit behind the notice and never fire.
 
-The plugin also records how long the pending batch has been waiting
-(`pendingSince` in the session state, `pendingAgeMinutes` in `dispatch` lines)
-and how many requests carried it (`pendingRequests` / `burstRequests`).
+The plugin also records how long the pending batch has been waiting, starting
+at its first request rather than only after 55% (`pendingSince` in the session
+state, `pendingAgeMinutes` in `dispatch` lines), and how many requests carried
+it (`pendingRequests` / `burstRequests`).
 Nothing acts on it yet: the boundary still moves on size alone. The age and
 burst length are there so a time-based flush can be justified from real cycles —
 whether pending output regularly sits through a warm window, and whether
@@ -355,7 +369,8 @@ Written to `${XDG_DATA_HOME:-~/.local/share}/opencode/context-wrapup/`:
   the cold flag — `neutralized`, `cleared`,
   `savedChars`, `pendingChars` — output that is eligible but waiting for the
   next batch — `pendingAgeMinutes` and `burstRequests`, how long that batch has
-  waited and how many requests carried it).
+  waited and how many requests carried it; `stage` / `clearStage` record which
+  move armed and how many are done).
   A `dispatch` line is followed by a `dispatchResult` line for the step that
   starts after it (the request that actually carries the moved boundary), with
   that step's `input`, `cacheRead`, `cacheWrite`, and `output`, which is what
@@ -376,7 +391,7 @@ Written to `${XDG_DATA_HOME:-~/.local/share}/opencode/context-wrapup/`:
 
 ## Reloads
 
-OpenCode 2.4.3 hot-reloads the config for any CLI command that touches the
+OpenCode 2.4.x hot-reloads the config for any CLI command that touches the
 server (`plugin list`, `plugin check`, `plugin update`, `reload`): watchers
 stop, the plugin is loaded again, watchers start. The previous instance is not
 disposed, so its event subscription keeps running — measured live, every

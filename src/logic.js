@@ -197,16 +197,17 @@ export function setWindow(state, limit) {
   return state
 }
 
-// [WHY] The 30k-character default was measured on a 200k window. On a 1M
-// A warm move invalidates the cached prefix back to the first cleared result,
-// so it has to remove enough of the live context to be worth that re-read. The
-// default share is 10% of the tokens the session currently carries; Anthropic's
-// documented example clears 5k of a 30k trigger (about 17%), and this
-// provider's cache read is 2%, five times cheaper than the 10% multiplier.
-// `clearAtLeast` is the absolute character floor; `clearShare` is a second,
-// relative floor on the live context. A configured 0 turns off only the
-// absolute floor, so a share can still keep a tiny batch from paying the cache
-// invalidation. A cold request already pays the full read, so it skips both.
+// [WHY] The 30k-character floor was measured on a 200k window. On a 1M window
+// the same floor is a much smaller share of the live context, so `clearShare`
+// supplies the floor that scales: a move must remove at least 10% of the tokens
+// the session carries. A warm move invalidates the cached prefix back to the
+// first cleared result, so it has to remove enough context to be worth that
+// re-read. Anthropic's documented example clears 5k of a 30k trigger (about
+// 17%), and this provider's cache read is 2%, five times cheaper than the 10%
+// multiplier. `clearAtLeast` is the absolute character floor; `clearShare` is a
+// second, relative floor. A configured 0 turns off only the absolute floor, so
+// a share can still keep a tiny batch from paying the cache invalidation. A
+// cold request already pays the full read, so it skips both.
 export function clearBudget(
   window,
   { clearAtLeast = 0, keepRecentTokens = 0, clearShare = 0, used = 0 } = {},
