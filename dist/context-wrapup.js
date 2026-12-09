@@ -43,6 +43,9 @@ function shouldArm(used, limit, threshold = THRESHOLD, minRemaining = MIN_REMAIN
 function defaultStages(_window) {
   return [0.55];
 }
+function clampStages(stages, high) {
+  return stages.map((at) => Math.min(at, high)).filter((at) => at > 0);
+}
 function createState(config = {}) {
   return {
     phase: "idle",
@@ -131,7 +134,7 @@ function clearBudget(window, { clearAtLeast = 0, keepRecentTokens = 0, clearShar
   const safe = Number.isFinite(window) && window > 0 ? window : 0;
   const suffixTokens = keepRecentTokens > 0 ? Math.min(keepRecentTokens, Math.round(safe * 0.05)) : 0;
   const shareFloor = used > 0 && clearShare > 0 ? Math.round(used * clearShare) * 4 : 0;
-  const floor = cold || clearAtLeast === 0 ? 0 : Math.max(clearAtLeast, shareFloor);
+  const floor = cold ? 0 : Math.max(clearAtLeast, shareFloor);
   return {
     clearAtLeast: floor,
     keepRecentChars: suffixTokens * 4
@@ -809,43 +812,41 @@ var index_default = {
       let stage = -1;
       if (config.toolClearing && s.root && !s.compacting) {
         const high = s.threshold ?? defaultThreshold(s.limit);
-        const stages = config.clearStages ?? defaultStages(s.limit).map((item) => Math.min(item, high));
+        const stages = clampStages(config.clearStages ?? defaultStages(s.limit), high);
         stage = shouldClear(s, stages, cold);
-        if (stage >= 0) {
-          const wasPendingSince = s.pendingSince;
-          const wasPendingRequests = s.pendingRequests;
-          const budget = clearBudget(
-            s.limit,
-            {
-              clearAtLeast: config.clearAtLeast,
-              keepRecentTokens: config.keepRecentTokens,
-              clearShare: config.clearShare,
-              used: s.used
-            },
-            { cold }
-          );
-          const result = clearToolOutputs(draft, {
-            keepRecent: config.keepRecent,
-            keepRecentChars: budget.keepRecentChars,
-            minChars: config.minChars,
-            clearAtLeast: budget.clearAtLeast,
-            through: s.clearedThrough
-          });
-          cleared = result.cleared;
-          savedChars = result.savedChars;
-          pendingChars = result.pendingChars;
-          const tracked = trackPending(s, { pendingChars, moved: cleared > 0 });
-          pendingAgeMinutes = tracked.pendingAgeMinutes;
-          burstRequests = tracked.burstRequests;
-          s.lastPendingChars = pendingChars;
-          s.lastSavedChars = savedChars;
-          if (cleared > 0) {
-            s.clearStage = Math.max(s.clearStage ?? 0, stage + 1);
-          }
-          if (result.through !== s.clearedThrough || s.pendingSince !== wasPendingSince || s.pendingRequests !== wasPendingRequests || cleared > 0) {
-            s.clearedThrough = result.through;
-            persist(sessionID, s);
-          }
+        const wasPendingSince = s.pendingSince;
+        const wasPendingRequests = s.pendingRequests;
+        const budget = clearBudget(
+          s.limit,
+          {
+            clearAtLeast: config.clearAtLeast,
+            keepRecentTokens: config.keepRecentTokens,
+            clearShare: config.clearShare,
+            used: s.used
+          },
+          { cold }
+        );
+        const result = clearToolOutputs(draft, {
+          keepRecent: config.keepRecent,
+          keepRecentChars: budget.keepRecentChars,
+          minChars: config.minChars,
+          clearAtLeast: stage >= 0 ? budget.clearAtLeast : Number.POSITIVE_INFINITY,
+          through: s.clearedThrough
+        });
+        cleared = result.cleared;
+        savedChars = result.savedChars;
+        pendingChars = result.pendingChars;
+        const tracked = trackPending(s, { pendingChars, moved: cleared > 0 });
+        pendingAgeMinutes = tracked.pendingAgeMinutes;
+        burstRequests = tracked.burstRequests;
+        s.lastPendingChars = pendingChars;
+        s.lastSavedChars = savedChars;
+        if (cleared > 0) {
+          s.clearStage = Math.max(s.clearStage ?? 0, stage + 1);
+        }
+        if (result.through !== s.clearedThrough || s.pendingSince !== wasPendingSince || s.pendingRequests !== wasPendingRequests || cleared > 0) {
+          s.clearedThrough = result.through;
+          persist(sessionID, s);
         }
       }
       if (stale.neutralized || cleared || pendingChars || stage >= 0) {
